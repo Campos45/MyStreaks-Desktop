@@ -2,48 +2,78 @@
 @tailwind components;
 @tailwind utilities;
 
-/* Clean Light Mode overrides when html does not have .dark */
+/* Light Mode fallbacks for components without explicit light utilities */
 html:not(.dark) body,
 html:not(.dark) .bg-slate-950 {
-  background-color: #f8fafc !important;
-  color: #0f172a !important;
+  background-color: #f8fafc;
+  color: #0f172a;
 }
 
 html:not(.dark) .bg-slate-900,
+html:not(.dark) .bg-slate-900\/80,
 html:not(.dark) .bg-slate-900\/70,
 html:not(.dark) .bg-slate-900\/60,
-html:not(.dark) .bg-slate-900\/80,
-html:not(.dark) .bg-slate-900\/50 {
-  background-color: #ffffff !important;
+html:not(.dark) .bg-slate-900\/50,
+html:not(.dark) .bg-slate-900\/40 {
+  background-color: #ffffff;
 }
 
 html:not(.dark) .bg-slate-950\/60,
 html:not(.dark) .bg-slate-950\/50,
-html:not(.dark) .bg-slate-950\/40 {
-  background-color: #f1f5f9 !important;
+html:not(.dark) .bg-slate-950\/40,
+html:not(.dark) .bg-slate-800 {
+  background-color: #f1f5f9;
 }
 
 html:not(.dark) .border-slate-800,
 html:not(.dark) .border-slate-800\/80,
 html:not(.dark) .border-slate-700 {
-  border-color: #e2e8f0 !important;
+  border-color: #cbd5e1;
 }
 
-html:not(.dark) .text-white:not(.bg-indigo-600):not(.bg-orange-600):not(.bg-emerald-600):not(.bg-amber-600),
+html:not(.dark) .text-white:not(.bg-indigo-600):not(.bg-orange-600):not(.bg-emerald-600):not(.bg-amber-600):not(.bg-red-600),
 html:not(.dark) .text-slate-100,
 html:not(.dark) .text-slate-200 {
-  color: #0f172a !important;
+  color: #0f172a;
 }
 
 html:not(.dark) .text-slate-300,
 html:not(.dark) .text-slate-400 {
-  color: #475569 !important;
+  color: #475569;
 }
 
 html:not(.dark) input,
 html:not(.dark) select,
 html:not(.dark) textarea {
-  background-color: #f8fafc !important;
-  color: #0f172a !important;
-  border-color: #cbd5e1 !important;
+  background-color: #ffffff;
+  color: #0f172a;
+  border-color: #cbd5e1;
+}
+
+/* TipTap rich editor base styling */
+.ProseMirror {
+  outline: none;
+  min-height: 220px;
+}
+
+.ProseMirror h1 {
+  font-size: 1.5rem;
+  font-weight: 700;
+  margin-bottom: 0.5rem;
+}
+
+.ProseMirror h2 {
+  font-size: 1.25rem;
+  font-weight: 600;
+  margin-bottom: 0.4rem;
+}
+
+.ProseMirror ul {
+  list-style-type: disc;
+  padding-left: 1.5rem;
+}
+
+.ProseMirror ol {
+  list-style-type: decimal;
+  padding-left: 1.5rem;
 }

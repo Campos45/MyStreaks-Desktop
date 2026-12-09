@@ -27,6 +27,7 @@ pub struct AndroidBackup {
 #[derive(Debug, Serialize, Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 pub struct AndroidTag {
+    pub sync_id: Option<String>,
     #[serde(deserialize_with = "de_null_default")]
     pub name: String,
     #[serde(deserialize_with = "de_null_default")]
@@ -38,6 +39,7 @@ pub struct AndroidTag {
 #[derive(Debug, Serialize, Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 pub struct AndroidSubTask {
+    pub sync_id: Option<String>,
     #[serde(deserialize_with = "de_null_default")]
     pub name: String,
     #[serde(deserialize_with = "de_null_default")]
@@ -47,6 +49,7 @@ pub struct AndroidSubTask {
 #[derive(Debug, Serialize, Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 pub struct AndroidTask {
+    pub sync_id: Option<String>,
     #[serde(deserialize_with = "de_null_default")]
     pub name: String,
     #[serde(deserialize_with = "de_null_default")]
@@ -83,6 +86,7 @@ pub struct AndroidStreakRecord {
 #[derive(Debug, Serialize, Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 pub struct AndroidStreak {
+    pub sync_id: Option<String>,
     #[serde(deserialize_with = "de_null_default")]
     pub name: String,
     #[serde(rename = "type", deserialize_with = "de_null_default")]
@@ -105,6 +109,7 @@ pub struct AndroidStreak {
 #[derive(Debug, Serialize, Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 pub struct AndroidList {
+    pub sync_id: Option<String>,
     #[serde(deserialize_with = "de_null_default")]
     pub name: String,
     #[serde(deserialize_with = "de_null_default")]
@@ -122,10 +127,12 @@ pub struct AndroidList {
 #[derive(Debug, Serialize, Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 pub struct AndroidDiaryEntry {
+    pub sync_id: Option<String>,
     #[serde(deserialize_with = "de_null_default")]
     pub date_millis: i64,
     #[serde(deserialize_with = "de_null_default")]
     pub content: String,
+    pub mood: Option<String>,
     pub updated_at: Option<i64>,
 }
 
@@ -177,8 +184,15 @@ pub fn import_backup_file(conn: &mut Connection, path: &Path) -> Result<ImportSu
                 Some(t) if !t.trim().is_empty() => vec![t],
                 _ => vec!["S", "T", "L"],
             };
+            let types_len = types.len();
             for t in types {
-                let sync_id = deterministic_sync_id("tag", &format!("{}:{}", t, tag.name));
+                let sync_id = tag
+                    .sync_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && types_len == 1)
+                    .map(String::from)
+                    .unwrap_or_else(|| deterministic_sync_id("tag", &format!("{}:{}", t, tag.name)));
                 tx.execute(
                     "INSERT INTO tags (sync_id, name, color, type, updated_at, is_dirty)
                      VALUES (?1, ?2, ?3, ?4, ?5, 1)
@@ -201,7 +215,13 @@ pub fn import_backup_file(conn: &mut Connection, path: &Path) -> Result<ImportSu
                 continue;
             }
             let stype = if s.streak_type.is_empty() { "D" } else { &s.streak_type };
-            let sync_id = deterministic_sync_id("streak", &format!("{}:{}", stype, s.name));
+            let sync_id = s
+                .sync_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| deterministic_sync_id("streak", &format!("{}:{}", stype, s.name)));
             let completed_json = serde_json::to_string(&s.completed_dates).unwrap_or("[]".into());
             let notify_json = serde_json::to_string(&s.notify_days).unwrap_or("[]".into());
             let history_json = serde_json::to_string(&s.history).unwrap_or("[]".into());
@@ -256,8 +276,14 @@ pub fn import_backup_file(conn: &mut Connection, path: &Path) -> Result<ImportSu
                 t.due_date.unwrap_or(0),
                 t.order_index
             );
-            let task_sync_id = deterministic_sync_id("task", &natural_key);
-            let priority = if t.priority == 0 { 3 } else { t.priority };
+            let task_sync_id = t
+                .sync_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| deterministic_sync_id("task", &natural_key));
+            let priority = if t.priority <= 0 { 3 } else { t.priority.clamp(1, 5) };
 
             tx.execute(
                 "INSERT INTO tasks (
@@ -306,8 +332,15 @@ pub fn import_backup_file(conn: &mut Connection, path: &Path) -> Result<ImportSu
                 if sub.name.trim().is_empty() {
                     continue;
                 }
-                let sub_sync_id =
-                    deterministic_sync_id("subtask", &format!("{task_sync_id}:{idx}:{}", sub.name));
+                let sub_sync_id = sub
+                    .sync_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .map(String::from)
+                    .unwrap_or_else(|| {
+                        deterministic_sync_id("subtask", &format!("{task_sync_id}:{idx}:{}", sub.name))
+                    });
                 tx.execute(
                     "INSERT INTO subtasks (sync_id, task_sync_id, name, is_completed, order_index, updated_at)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -337,7 +370,13 @@ pub fn import_backup_file(conn: &mut Connection, path: &Path) -> Result<ImportSu
             } else {
                 l.name.trim()
             };
-            let sync_id = deterministic_sync_id("list", &format!("{}:{}", title, l.order_index));
+            let sync_id = l
+                .sync_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| deterministic_sync_id("list", &format!("{}:{}", title, l.order_index)));
             tx.execute(
                 "INSERT INTO lists (
                     sync_id, name, content, tag, background_color,
@@ -373,17 +412,24 @@ pub fn import_backup_file(conn: &mut Connection, path: &Path) -> Result<ImportSu
     if let Some(entries) = backup.diary_entries {
         for d in entries {
             let date_iso = millis_to_iso_date(d.date_millis);
-            let sync_id = deterministic_sync_id("diary", &date_iso);
+            let sync_id = d
+                .sync_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| deterministic_sync_id("diary", &date_iso));
             let updated_at = d.updated_at.unwrap_or(now);
             tx.execute(
-                "INSERT INTO diary_entries (sync_id, date_iso, content, updated_at, is_dirty)
-                 VALUES (?1, ?2, ?3, ?4, 1)
+                "INSERT INTO diary_entries (sync_id, date_iso, content, mood, updated_at, is_dirty)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 1)
                  ON CONFLICT(date_iso) DO UPDATE SET
                     content = excluded.content,
+                    mood = COALESCE(excluded.mood, diary_entries.mood),
                     updated_at = excluded.updated_at,
                     deleted_at = NULL,
                     is_dirty = 1",
-                params![sync_id, date_iso, d.content, updated_at],
+                params![sync_id, date_iso, d.content, d.mood, updated_at],
             )
             .map_err(|e| format!("Erro ao importar diário: {e}"))?;
             summary.diary_entries += 1;
@@ -411,14 +457,15 @@ pub fn export_backup_file(conn: &Connection, path: &Path) -> Result<(), String> 
     let mut tags = Vec::new();
     {
         let mut stmt = conn
-            .prepare("SELECT name, color, type FROM tags WHERE deleted_at IS NULL")
+            .prepare("SELECT sync_id, name, color, type FROM tags WHERE deleted_at IS NULL")
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map([], |r| {
                 Ok(AndroidTag {
-                    name: r.get(0)?,
-                    color: r.get(1)?,
-                    tag_type: Some(r.get(2)?),
+                    sync_id: Some(r.get(0)?),
+                    name: r.get(1)?,
+                    color: r.get(2)?,
+                    tag_type: Some(r.get(3)?),
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -431,23 +478,24 @@ pub fn export_backup_file(conn: &Connection, path: &Path) -> Result<(), String> 
     {
         let mut stmt = conn
             .prepare(
-                "SELECT name, type, is_archived, order_index, remind_hour, remind_minute, tag, completed_dates_json, notify_days_json, history_json
+                "SELECT sync_id, name, type, is_archived, order_index, remind_hour, remind_minute, tag, completed_dates_json, notify_days_json, history_json
                  FROM streaks WHERE deleted_at IS NULL",
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map([], |r| {
-                let completed_json: String = r.get(7)?;
-                let notify_json: String = r.get(8)?;
-                let history_json: String = r.get(9)?;
+                let completed_json: String = r.get(8)?;
+                let notify_json: String = r.get(9)?;
+                let history_json: String = r.get(10)?;
                 Ok(AndroidStreak {
-                    name: r.get(0)?,
-                    streak_type: r.get(1)?,
-                    is_archived: r.get::<_, i32>(2)? != 0,
-                    order_index: r.get(3)?,
-                    remind_hour: r.get(4)?,
-                    remind_minute: r.get(5)?,
-                    tag: r.get(6)?,
+                    sync_id: Some(r.get(0)?),
+                    name: r.get(1)?,
+                    streak_type: r.get(2)?,
+                    is_archived: r.get::<_, i32>(3)? != 0,
+                    order_index: r.get(4)?,
+                    remind_hour: r.get(5)?,
+                    remind_minute: r.get(6)?,
+                    tag: r.get(7)?,
                     completed_dates: serde_json::from_str(&completed_json).unwrap_or_default(),
                     notify_days: serde_json::from_str(&notify_json).unwrap_or_default(),
                     history: serde_json::from_str(&history_json).unwrap_or_default(),
@@ -468,15 +516,16 @@ pub fn export_backup_file(conn: &Connection, path: &Path) -> Result<(), String> 
             )
             .map_err(|e| e.to_string())?;
         let mut sub_stmt = conn
-            .prepare("SELECT name, is_completed FROM subtasks WHERE task_sync_id = ?1 AND deleted_at IS NULL ORDER BY order_index ASC")
+            .prepare("SELECT sync_id, name, is_completed FROM subtasks WHERE task_sync_id = ?1 AND deleted_at IS NULL ORDER BY order_index ASC")
             .map_err(|e| e.to_string())?;
 
         let rows = stmt
             .query_map([], |r| {
                 let sync_id: String = r.get(0)?;
                 Ok((
-                    sync_id,
+                    sync_id.clone(),
                     AndroidTask {
+                        sync_id: Some(sync_id),
                         name: r.get(1)?,
                         is_completed: r.get::<_, i32>(2)? != 0,
                         completion_date: r.get(3)?,
@@ -499,8 +548,9 @@ pub fn export_backup_file(conn: &Connection, path: &Path) -> Result<(), String> 
         for (sync_id, mut task) in rows.flatten() {
             if let Ok(sub_rows) = sub_stmt.query_map([sync_id], |sr| {
                 Ok(AndroidSubTask {
-                    name: sr.get(0)?,
-                    is_completed: sr.get::<_, i32>(1)? != 0,
+                    sync_id: Some(sr.get(0)?),
+                    name: sr.get(1)?,
+                    is_completed: sr.get::<_, i32>(2)? != 0,
                 })
             }) {
                 task.sub_tasks = sub_rows.flatten().collect();
@@ -512,18 +562,19 @@ pub fn export_backup_file(conn: &Connection, path: &Path) -> Result<(), String> 
     let mut lists = Vec::new();
     {
         let mut stmt = conn
-            .prepare("SELECT name, content, tag, background_color, is_pinned, order_index, is_archived FROM lists WHERE deleted_at IS NULL")
+            .prepare("SELECT sync_id, name, content, tag, background_color, is_pinned, order_index, is_archived FROM lists WHERE deleted_at IS NULL")
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map([], |r| {
                 Ok(AndroidList {
-                    name: r.get(0)?,
-                    content: r.get(1)?,
-                    tag: r.get(2)?,
-                    background_color: r.get(3)?,
-                    is_pinned: r.get::<_, i32>(4)? != 0,
-                    order_index: r.get(5)?,
-                    is_archived: r.get::<_, i32>(6)? != 0,
+                    sync_id: Some(r.get(0)?),
+                    name: r.get(1)?,
+                    content: r.get(2)?,
+                    tag: r.get(3)?,
+                    background_color: r.get(4)?,
+                    is_pinned: r.get::<_, i32>(5)? != 0,
+                    order_index: r.get(6)?,
+                    is_archived: r.get::<_, i32>(7)? != 0,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -535,15 +586,17 @@ pub fn export_backup_file(conn: &Connection, path: &Path) -> Result<(), String> 
     let mut diary_entries = Vec::new();
     {
         let mut stmt = conn
-            .prepare("SELECT date_iso, content, updated_at FROM diary_entries WHERE deleted_at IS NULL")
+            .prepare("SELECT sync_id, date_iso, content, mood, updated_at FROM diary_entries WHERE deleted_at IS NULL")
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map([], |r| {
-                let date_iso: String = r.get(0)?;
+                let date_iso: String = r.get(1)?;
                 Ok(AndroidDiaryEntry {
+                    sync_id: Some(r.get(0)?),
                     date_millis: iso_date_to_millis(&date_iso),
-                    content: r.get(1)?,
-                    updated_at: Some(r.get(2)?),
+                    content: r.get(2)?,
+                    mood: r.get(3)?,
+                    updated_at: Some(r.get(4)?),
                 })
             })
             .map_err(|e| e.to_string())?;

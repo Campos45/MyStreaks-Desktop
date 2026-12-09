@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
@@ -12,16 +12,24 @@ import {
   ShieldCheck,
   KeyRound,
   AlertTriangle,
+  RefreshCw,
+  WifiOff,
+  CheckCircle2,
 } from "lucide-react";
 import StreaksView from "./components/StreaksView";
 import TasksView from "./components/TasksView";
 import WeekView from "./components/WeekView";
 import DiaryView from "./components/DiaryView";
-import ListsView from "./components/ListsView";
+const ListsView = lazy(() => import("./components/ListsView"));
 import SettingsView from "./components/SettingsView";
 import ConflictsModal from "./components/ConflictsModal";
 import { TRANSLATIONS, type LangCode } from "./i18n";
-import type { SyncConflictDto, TagDto } from "./types";
+import type {
+  SyncConfigDto,
+  SyncConflictDto,
+  SyncStatusEvent,
+  TagDto,
+} from "./types";
 
 type VaultStatus = {
   is_initialized: boolean;
@@ -57,6 +65,7 @@ export default function App() {
   const [restoreServerUrl, setRestoreServerUrl] = useState("");
   const [restoreClientId, setRestoreClientId] = useState("");
   const [restoreClientSecret, setRestoreClientSecret] = useState("");
+  const [showRestoreAdvanced, setShowRestoreAdvanced] = useState(false);
   const [restoreUseRk, setRestoreUseRk] = useState(false);
   const [restoreSecret, setRestoreSecret] = useState("");
   const [restoreNewPw, setRestoreNewPw] = useState("");
@@ -68,6 +77,17 @@ export default function App() {
   const [tags, setTags] = useState<TagDto[]>([]);
   const [conflicts, setConflicts] = useState<SyncConflictDto[]>([]);
   const [showConflicts, setShowConflicts] = useState(false);
+  const [syncConfig, setSyncConfig] = useState<SyncConfigDto | null>(null);
+  const [syncStatus, setSyncStatus] = useState<SyncStatusEvent | null>(null);
+  const [showAdoptKeyModal, setShowAdoptKeyModal] = useState(false);
+  const [adoptSecret, setAdoptSecret] = useState("");
+  const [adoptUseRk, setAdoptUseRk] = useState(false);
+  const [adoptNewPw, setAdoptNewPw] = useState("");
+  const [adoptError, setAdoptError] = useState<string | null>(null);
+  const [adoptingKey, setAdoptingKey] = useState(false);
+  const [autoLockMinutes, setAutoLockMinutes] = useState<number>(
+    () => Number(localStorage.getItem("mystreaks_autolock_min") || "0")
+  );
   const [syncVersion, setSyncVersion] = useState(0);
   const [darkMode, setDarkMode] = useState<boolean>(
     () => localStorage.getItem("mystreaks_theme") !== "light"
@@ -86,16 +106,26 @@ export default function App() {
     localStorage.setItem("mystreaks_lang", next);
   };
 
+  const handleChangeAutoLockMinutes = (mins: number) => {
+    setAutoLockMinutes(mins);
+    localStorage.setItem("mystreaks_autolock_min", String(mins));
+  };
+
   const t = TRANSLATIONS[lang];
 
   const loadTagsAndConflicts = async () => {
     try {
-      const [tagData, conflictData] = await Promise.all([
+      const [tagData, conflictData, cfg] = await Promise.all([
         invoke<TagDto[]>("get_tags"),
         invoke<SyncConflictDto[]>("get_sync_conflicts"),
+        invoke<SyncConfigDto>("get_sync_config"),
       ]);
       setTags(tagData);
       setConflicts(conflictData);
+      setSyncConfig(cfg);
+      if (cfg.key_bundle_conflict) {
+        setShowAdoptKeyModal(true);
+      }
     } catch {
       // Vault locked
     }
@@ -115,14 +145,36 @@ export default function App() {
 
   useEffect(() => {
     refreshStatus();
-    const unlistenPromise = listen("sync-completed", () => {
+    const unlistenSync = listen("sync-completed", () => {
       loadTagsAndConflicts();
       setSyncVersion((v) => v + 1);
     });
+    const unlistenStatus = listen<SyncStatusEvent>("sync-status", (ev) => {
+      setSyncStatus(ev.payload);
+    });
     return () => {
-      unlistenPromise.then((unlisten) => unlisten());
+      unlistenSync.then((u) => u());
+      unlistenStatus.then((u) => u());
     };
   }, []);
+
+  useEffect(() => {
+    if (!status?.is_unlocked || autoLockMinutes <= 0) return;
+    let timer: ReturnType<typeof setTimeout>;
+    const resetTimer = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        invoke("lock_vault").then(() => refreshStatus());
+      }, autoLockMinutes * 60_000);
+    };
+    const events = ["mousemove", "keydown", "mousedown", "scroll"] as const;
+    events.forEach((ev) => window.addEventListener(ev, resetTimer));
+    resetTimer();
+    return () => {
+      clearTimeout(timer);
+      events.forEach((ev) => window.removeEventListener(ev, resetTimer));
+    };
+  }, [status?.is_unlocked, autoLockMinutes]);
 
   const handleSetup = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -190,7 +242,7 @@ export default function App() {
     try {
       await invoke("restore_from_server_bundle", {
         serverUrl: restoreServerUrl,
-        googleClientId: restoreClientId,
+        googleClientId: restoreClientId.trim() || null,
         googleClientSecret: restoreClientSecret.trim() || null,
         secret: restoreSecret,
         useRecoveryKey: restoreUseRk,
@@ -349,22 +401,30 @@ export default function App() {
                 className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-xs text-white"
                 required
               />
-              <div className="grid grid-cols-2 gap-2">
-                <input
-                  value={restoreClientId}
-                  onChange={(e) => setRestoreClientId(e.target.value)}
-                  placeholder="Google Client ID"
-                  className="rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-xs text-white"
-                  required
-                />
-                <input
-                  type="password"
-                  value={restoreClientSecret}
-                  onChange={(e) => setRestoreClientSecret(e.target.value)}
-                  placeholder="Client Secret (opc.)"
-                  className="rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-xs text-white"
-                />
-              </div>
+              {showRestoreAdvanced && (
+                <div className="grid grid-cols-2 gap-2">
+                  <input
+                    value={restoreClientId}
+                    onChange={(e) => setRestoreClientId(e.target.value)}
+                    placeholder="Google Client ID (opc.)"
+                    className="rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-xs text-white"
+                  />
+                  <input
+                    type="password"
+                    value={restoreClientSecret}
+                    onChange={(e) => setRestoreClientSecret(e.target.value)}
+                    placeholder="Client Secret (opc.)"
+                    className="rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-xs text-white"
+                  />
+                </div>
+              )}
+              <button
+                type="button"
+                onClick={() => setShowRestoreAdvanced((v) => !v)}
+                className="text-[11px] text-slate-400 hover:text-slate-200 underline"
+              >
+                {showRestoreAdvanced ? "Ocultar avançado" : "Avançado (Client ID opcional)"}
+              </button>
               <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
                 <input
                   type="checkbox"
@@ -524,6 +584,37 @@ export default function App() {
         </div>
 
         <div className="space-y-1.5">
+          {syncConfig?.is_authenticated && (
+            <div className="px-3 py-1.5 rounded-xl text-[11px] flex items-center gap-2 text-slate-400 bg-slate-950/50 border border-slate-800/60">
+              {syncStatus?.state === "offline" ? (
+                <>
+                  <WifiOff className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                  <span className="truncate">{t.offline}</span>
+                </>
+              ) : syncStatus?.state === "error" ? (
+                <>
+                  <AlertTriangle className="w-3.5 h-3.5 text-red-400 shrink-0" />
+                  <span className="truncate text-red-300" title={syncStatus.message}>
+                    {t.syncError}
+                  </span>
+                </>
+              ) : (
+                <>
+                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                  <span className="truncate">{t.synced}</span>
+                </>
+              )}
+            </div>
+          )}
+          {syncConfig?.key_bundle_conflict && (
+            <button
+              onClick={() => setShowAdoptKeyModal(true)}
+              className="w-full flex items-center gap-2 px-3 py-2 rounded-xl text-xs font-medium bg-red-500/15 text-red-300 border border-red-500/30 hover:bg-red-500/25 transition"
+            >
+              <KeyRound className="w-4 h-4 shrink-0" />
+              <span className="truncate">{t.adoptServerKey}</span>
+            </button>
+          )}
           {conflicts.length > 0 && (
             <button
               onClick={() => setShowConflicts(true)}
@@ -549,11 +640,19 @@ export default function App() {
       </aside>
 
       <main className="flex-1 p-8 overflow-y-auto">
-        {activeTab === "streaks" && <StreaksView key={`s-${syncVersion}`} tags={tags} />}
-        {activeTab === "tasks" && <TasksView key={`t-${syncVersion}`} tags={tags} />}
-        {activeTab === "week" && <WeekView key={`w-${syncVersion}`} />}
-        {activeTab === "diary" && <DiaryView key={`d-${syncVersion}`} />}
-        {activeTab === "lists" && <ListsView key={`l-${syncVersion}`} tags={tags} />}
+        {activeTab === "streaks" && <StreaksView key={`s-${syncVersion}`} tags={tags} lang={lang} />}
+        {activeTab === "tasks" && <TasksView key={`t-${syncVersion}`} tags={tags} lang={lang} />}
+        {activeTab === "week" && <WeekView key={`w-${syncVersion}`} lang={lang} />}
+        {activeTab === "diary" && <DiaryView key={`d-${syncVersion}`} lang={lang} />}
+        {activeTab === "lists" && (
+          <Suspense
+            fallback={
+              <div className="text-sm text-slate-400">A carregar editor...</div>
+            }
+          >
+            <ListsView key={`l-${syncVersion}`} tags={tags} lang={lang} />
+          </Suspense>
+        )}
         {activeTab === "settings" && (
           <SettingsView
             tags={tags}
@@ -563,6 +662,9 @@ export default function App() {
             onToggleDarkMode={() => setDarkMode((d) => !d)}
             lang={lang}
             onChangeLang={handleChangeLang}
+            autoLockMinutes={autoLockMinutes}
+            onChangeAutoLockMinutes={handleChangeAutoLockMinutes}
+            onOpenAdoptKey={() => setShowAdoptKeyModal(true)}
           />
         )}
       </main>
@@ -570,9 +672,108 @@ export default function App() {
       {showConflicts && (
         <ConflictsModal
           conflicts={conflicts}
+          lang={lang}
           onClose={() => setShowConflicts(false)}
           onResolved={loadTagsAndConflicts}
         />
+      )}
+
+      {showAdoptKeyModal && (
+        <div className="fixed inset-0 bg-black/75 flex items-center justify-center p-4 z-50">
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              setAdoptError(null);
+              setAdoptingKey(true);
+              try {
+                await invoke("adopt_server_key_bundle", {
+                  secret: adoptSecret,
+                  useRecoveryKey: adoptUseRk,
+                  newPassword: adoptUseRk && adoptNewPw.trim() ? adoptNewPw.trim() : null,
+                });
+                setAdoptSecret("");
+                setAdoptNewPw("");
+                setShowAdoptKeyModal(false);
+                await loadTagsAndConflicts();
+                setSyncVersion((v) => v + 1);
+              } catch (err) {
+                setAdoptError(String(err));
+              } finally {
+                setAdoptingKey(false);
+              }
+            }}
+            className="max-w-md w-full rounded-2xl border border-amber-500/40 bg-slate-900 p-6 space-y-4 shadow-2xl"
+          >
+            <div className="flex items-start gap-3">
+              <KeyRound className="w-6 h-6 text-amber-400 shrink-0 mt-0.5" />
+              <div>
+                <h3 className="text-base font-semibold text-white">
+                  {t.keyConflictTitle}
+                </h3>
+                <p className="text-xs text-slate-400 mt-1">
+                  {t.keyConflictDesc}
+                </p>
+              </div>
+            </div>
+
+            {adoptError && (
+              <div className="rounded-xl bg-red-950/60 border border-red-500/40 p-2.5 text-xs text-red-200">
+                {adoptError}
+              </div>
+            )}
+
+            <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={adoptUseRk}
+                onChange={(e) => setAdoptUseRk(e.target.checked)}
+                className="rounded border-slate-700 bg-slate-950"
+              />
+              Usar Recovery Key em vez da Master Password
+            </label>
+
+            <input
+              type={adoptUseRk ? "text" : "password"}
+              value={adoptSecret}
+              onChange={(e) => setAdoptSecret(e.target.value)}
+              placeholder={
+                adoptUseRk
+                  ? "Recovery Key original (XXXX-XXXX-...)"
+                  : "Master Password original da conta"
+              }
+              className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-xs text-white"
+              required
+            />
+
+            {adoptUseRk && (
+              <input
+                type="password"
+                value={adoptNewPw}
+                onChange={(e) => setAdoptNewPw(e.target.value)}
+                placeholder="Nova Master Password local (opcional, 8+ chars)"
+                className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-xs text-white"
+              />
+            )}
+
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setShowAdoptKeyModal(false)}
+                className="px-4 py-2 rounded-xl text-xs text-slate-400 hover:text-white"
+              >
+                {t.cancel}
+              </button>
+              <button
+                type="submit"
+                disabled={adoptingKey}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-500 disabled:opacity-50 text-xs font-medium text-white"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${adoptingKey ? "animate-spin" : ""}`} />
+                {adoptingKey ? "..." : t.adoptServerKey}
+              </button>
+            </div>
+          </form>
+        </div>
       )}
     </div>
   );

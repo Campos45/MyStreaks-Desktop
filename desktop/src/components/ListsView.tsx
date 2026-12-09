@@ -1,5 +1,11 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import DOMPurify from "dompurify";
+import { useEditor, EditorContent } from "@tiptap/react";
+import StarterKit from "@tiptap/starter-kit";
+import UnderlineExt from "@tiptap/extension-underline";
+import { TextStyle } from "@tiptap/extension-text-style";
+import Color from "@tiptap/extension-color";
 import {
   Plus,
   Pin,
@@ -9,19 +15,25 @@ import {
   Italic,
   Underline,
   List,
+  Heading1,
+  Heading2,
+  Undo2,
+  Redo2,
+  RotateCcw,
   X,
 } from "lucide-react";
+import { TRANSLATIONS, type LangCode } from "../i18n";
 import type { ListDto, TagDto } from "../types";
 
 const NOTE_COLORS = [
-  "#1e293b", // Slate dark (default)
-  "#1e3a8a", // Blue
-  "#064e3b", // Emerald
-  "#78350f", // Amber
-  "#701a75", // Fuchsia
-  "#7f1d1d", // Red
-  "#fef3c7", // Warm light
-  "#ffffff", // White
+  "#1e293b",
+  "#1e3a8a",
+  "#064e3b",
+  "#78350f",
+  "#701a75",
+  "#7f1d1d",
+  "#fef3c7",
+  "#ffffff",
 ];
 
 function isLightHex(hex: string | null): boolean {
@@ -33,7 +45,14 @@ function isLightHex(hex: string | null): boolean {
   return luminance > 0.55;
 }
 
-export default function ListsView({ tags }: { tags: TagDto[] }) {
+export default function ListsView({
+  tags,
+  lang,
+}: {
+  tags: TagDto[];
+  lang: LangCode;
+}) {
+  const t = TRANSLATIONS[lang];
   const [lists, setLists] = useState<ListDto[]>([]);
   const [showArchived, setShowArchived] = useState(false);
   const [editing, setEditing] = useState<ListDto | null>(null);
@@ -44,7 +63,20 @@ export default function ListsView({ tags }: { tags: TagDto[] }) {
   const [bgColor, setBgColor] = useState("#1e293b");
   const [isPinned, setIsPinned] = useState(false);
   const [isArchived, setIsArchived] = useState(false);
-  const editorRef = useRef<HTMLDivElement>(null);
+
+  const [undoItem, setUndoItem] = useState<{ syncId: string; label: string } | null>(
+    null
+  );
+
+  const editor = useEditor({
+    extensions: [
+      StarterKit,
+      UnderlineExt,
+      TextStyle,
+      Color,
+    ],
+    content: "",
+  });
 
   const loadLists = async () => {
     const data = await invoke<ListDto[]>("get_lists", {
@@ -66,9 +98,7 @@ export default function ListsView({ tags }: { tags: TagDto[] }) {
       setBgColor(item.background_color || "#1e293b");
       setIsPinned(item.is_pinned);
       setIsArchived(item.is_archived);
-      setTimeout(() => {
-        if (editorRef.current) editorRef.current.innerHTML = item.content || "";
-      }, 0);
+      editor?.commands.setContent(DOMPurify.sanitize(item.content || ""));
     } else {
       setEditing(null);
       setIsNew(true);
@@ -77,15 +107,15 @@ export default function ListsView({ tags }: { tags: TagDto[] }) {
       setBgColor("#1e293b");
       setIsPinned(false);
       setIsArchived(false);
-      setTimeout(() => {
-        if (editorRef.current) editorRef.current.innerHTML = "";
-      }, 0);
+      editor?.commands.setContent("");
     }
   };
 
   const closeAndSave = async () => {
-    const htmlContent = editorRef.current?.innerHTML ?? "";
-    const plainText = editorRef.current?.innerText?.trim() ?? "";
+    const rawHtml = editor?.getHTML() ?? "";
+    const sanitizedHtml = DOMPurify.sanitize(rawHtml);
+    const plainText = editor?.getText().trim() ?? "";
+
     if (!name.trim() && !plainText && isNew) {
       setIsNew(false);
       setEditing(null);
@@ -96,7 +126,7 @@ export default function ListsView({ tags }: { tags: TagDto[] }) {
       input: {
         sync_id: editing?.sync_id ?? null,
         name: name.trim() || "Sem título",
-        content: htmlContent,
+        content: sanitizedHtml,
         tag: tag.trim() || null,
         background_color: bgColor,
         is_pinned: isPinned,
@@ -108,26 +138,36 @@ export default function ListsView({ tags }: { tags: TagDto[] }) {
     await loadLists();
   };
 
-  const handleDelete = async (syncId: string) => {
-    await invoke("delete_list", { syncId });
+  const handleDelete = async (item: ListDto) => {
+    await invoke("delete_list", { syncId: item.sync_id });
     setEditing(null);
     setIsNew(false);
+    setUndoItem({ syncId: item.sync_id, label: item.name });
+    setTimeout(() => {
+      setUndoItem((cur) => (cur?.syncId === item.sync_id ? null : cur));
+    }, 6000);
     await loadLists();
   };
 
-  const execFmt = (cmd: string) => {
-    document.execCommand(cmd, false);
-    editorRef.current?.focus();
+  const handleUndoDelete = async () => {
+    if (!undoItem) return;
+    await invoke("restore_deleted", {
+      entityType: "list",
+      syncId: undoItem.syncId,
+    });
+    setUndoItem(null);
+    await loadLists();
   };
 
   const getTagColor = (tagName: string | null) => {
     if (!tagName) return "#64748b";
     const found = tags.find(
-      (t) => t.name.toLowerCase() === tagName.toLowerCase() && t.type === "L"
+      (tg) => tg.name.toLowerCase() === tagName.toLowerCase() && tg.type === "L"
     );
     return found?.color || "#6366f1";
   };
 
+  const listTags = tags.filter((tg) => tg.type === "L");
   const isEditorOpen = isNew || editing !== null;
   const editorLight = isLightHex(bgColor);
 
@@ -135,7 +175,7 @@ export default function ListsView({ tags }: { tags: TagDto[] }) {
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h2 className="text-2xl font-bold text-white">Listas & Notas</h2>
+          <h2 className="text-2xl font-bold text-white">{t.lists} & Notas</h2>
           <p className="text-sm text-slate-400">
             Notas com formatação HTML compatível com a app Android
           </p>
@@ -191,7 +231,9 @@ export default function ListsView({ tags }: { tags: TagDto[] }) {
                     className={`text-xs line-clamp-6 prose prose-sm max-w-none ${
                       light ? "text-slate-700" : "text-slate-300"
                     }`}
-                    dangerouslySetInnerHTML={{ __html: item.content }}
+                    dangerouslySetInnerHTML={{
+                      __html: DOMPurify.sanitize(item.content),
+                    }}
                   />
                 </div>
 
@@ -208,6 +250,21 @@ export default function ListsView({ tags }: { tags: TagDto[] }) {
               </div>
             );
           })}
+        </div>
+      )}
+
+      {undoItem && (
+        <div className="fixed bottom-6 right-6 z-40 flex items-center gap-3 rounded-xl border border-slate-700 bg-slate-900 px-4 py-3 text-xs text-white shadow-xl">
+          <span>
+            "{undoItem.label}" — {t.deletedNotice}
+          </span>
+          <button
+            onClick={handleUndoDelete}
+            className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 px-2.5 py-1 font-medium text-white"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            {t.undo}
+          </button>
         </div>
       )}
 
@@ -247,8 +304,8 @@ export default function ListsView({ tags }: { tags: TagDto[] }) {
                 </button>
                 {editing && (
                   <button
-                    onClick={() => handleDelete(editing.sync_id)}
-                    title="Eliminar"
+                    onClick={() => handleDelete(editing)}
+                    title={t.delete}
                     className="p-2 rounded-lg text-red-500 hover:bg-red-500/10"
                   >
                     <Trash2 className="w-4 h-4" />
@@ -266,34 +323,94 @@ export default function ListsView({ tags }: { tags: TagDto[] }) {
 
             {/* Formatting & Color Toolbar */}
             <div className="flex flex-wrap items-center justify-between gap-2 py-2 border-y border-current/10">
-              <div className="flex items-center gap-1">
+              <div className="flex flex-wrap items-center gap-1">
                 <button
                   type="button"
-                  onClick={() => execFmt("bold")}
-                  className="p-1.5 rounded-lg hover:bg-black/10"
+                  onClick={() => editor?.chain().focus().toggleBold().run()}
+                  className={`p-1.5 rounded-lg hover:bg-black/10 ${
+                    editor?.isActive("bold") ? "bg-black/20" : ""
+                  }`}
+                  title="Negrito"
                 >
                   <Bold className="w-4 h-4" />
                 </button>
                 <button
                   type="button"
-                  onClick={() => execFmt("italic")}
-                  className="p-1.5 rounded-lg hover:bg-black/10"
+                  onClick={() => editor?.chain().focus().toggleItalic().run()}
+                  className={`p-1.5 rounded-lg hover:bg-black/10 ${
+                    editor?.isActive("italic") ? "bg-black/20" : ""
+                  }`}
+                  title="Itálico"
                 >
                   <Italic className="w-4 h-4" />
                 </button>
                 <button
                   type="button"
-                  onClick={() => execFmt("underline")}
-                  className="p-1.5 rounded-lg hover:bg-black/10"
+                  onClick={() => editor?.chain().focus().toggleUnderline().run()}
+                  className={`p-1.5 rounded-lg hover:bg-black/10 ${
+                    editor?.isActive("underline") ? "bg-black/20" : ""
+                  }`}
+                  title="Sublinhado"
                 >
                   <Underline className="w-4 h-4" />
                 </button>
                 <button
                   type="button"
-                  onClick={() => execFmt("insertUnorderedList")}
-                  className="p-1.5 rounded-lg hover:bg-black/10"
+                  onClick={() =>
+                    editor?.chain().focus().toggleHeading({ level: 1 }).run()
+                  }
+                  className={`p-1.5 rounded-lg hover:bg-black/10 ${
+                    editor?.isActive("heading", { level: 1 }) ? "bg-black/20" : ""
+                  }`}
+                  title="Título H1"
+                >
+                  <Heading1 className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    editor?.chain().focus().toggleHeading({ level: 2 }).run()
+                  }
+                  className={`p-1.5 rounded-lg hover:bg-black/10 ${
+                    editor?.isActive("heading", { level: 2 }) ? "bg-black/20" : ""
+                  }`}
+                  title="Subtítulo H2"
+                >
+                  <Heading2 className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => editor?.chain().focus().toggleBulletList().run()}
+                  className={`p-1.5 rounded-lg hover:bg-black/10 ${
+                    editor?.isActive("bulletList") ? "bg-black/20" : ""
+                  }`}
+                  title="Lista"
                 >
                   <List className="w-4 h-4" />
+                </button>
+                <input
+                  type="color"
+                  title="Cor do texto"
+                  onChange={(e) =>
+                    editor?.chain().focus().setColor(e.target.value).run()
+                  }
+                  className="w-6 h-6 rounded cursor-pointer border-0 bg-transparent p-0"
+                />
+                <button
+                  type="button"
+                  onClick={() => editor?.chain().focus().undo().run()}
+                  className="p-1.5 rounded-lg hover:bg-black/10"
+                  title="Desfazer"
+                >
+                  <Undo2 className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => editor?.chain().focus().redo().run()}
+                  className="p-1.5 rounded-lg hover:bg-black/10"
+                  title="Refazer"
+                >
+                  <Redo2 className="w-4 h-4" />
                 </button>
               </div>
 
@@ -311,28 +428,40 @@ export default function ListsView({ tags }: { tags: TagDto[] }) {
                     }`}
                   />
                 ))}
+                <input
+                  type="color"
+                  value={bgColor}
+                  onChange={(e) => setBgColor(e.target.value)}
+                  title="Cor personalizada do cartão"
+                  className="w-6 h-6 rounded-full cursor-pointer border border-slate-500/50 p-0 bg-transparent"
+                />
               </div>
             </div>
 
-            <div
-              ref={editorRef}
-              contentEditable
-              suppressContentEditableWarning
-              className="min-h-[240px] max-h-[380px] overflow-y-auto text-sm focus:outline-none leading-relaxed"
-            />
+            <div className="min-h-[240px] max-h-[380px] overflow-y-auto text-sm leading-relaxed">
+              <EditorContent editor={editor} />
+            </div>
 
             <div className="flex items-center justify-between pt-2 border-t border-current/10">
-              <input
-                value={tag}
-                onChange={(e) => setTag(e.target.value)}
-                placeholder="Tag (opcional)"
-                className="bg-black/10 rounded-lg px-3 py-1.5 text-xs focus:outline-none"
-              />
+              <div>
+                <input
+                  list="list-tags-list"
+                  value={tag}
+                  onChange={(e) => setTag(e.target.value)}
+                  placeholder="Tag (opcional)"
+                  className="bg-black/10 rounded-lg px-3 py-1.5 text-xs focus:outline-none"
+                />
+                <datalist id="list-tags-list">
+                  {listTags.map((tg) => (
+                    <option key={tg.sync_id} value={tg.name} />
+                  ))}
+                </datalist>
+              </div>
               <button
                 onClick={closeAndSave}
                 className="rounded-xl bg-indigo-600 hover:bg-indigo-500 px-4 py-2 text-sm font-medium text-white transition"
               >
-                Guardar e Fechar
+                {t.save}
               </button>
             </div>
           </div>

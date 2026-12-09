@@ -5,4 +5,8 @@ dist/
 *.sqlite
 *.bak
 .env
+**/.env
+!**/.env.example
+server/pgdata/
+server/backups/
 .DS_Store

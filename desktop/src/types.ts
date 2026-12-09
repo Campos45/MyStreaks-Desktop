@@ -15,6 +15,7 @@ export interface StreakDto {
   order_index: number;
   remind_hour: number | null;
   remind_minute: number | null;
+  notify_days: number[];
   tag: string | null;
   completed_dates: number[];
 }
@@ -76,6 +77,27 @@ export interface SyncConfigDto {
   email: string | null;
   last_revision: number;
   is_authenticated: boolean;
+  key_bundle_conflict: boolean;
+}
+
+export interface DeviceDto {
+  id: string;
+  deviceName: string;
+  createdAt: number;
+  expiresAt: number;
+}
+
+export interface TrashItemDto {
+  entity_type: string;
+  sync_id: string;
+  label: string;
+  deleted_at: number;
+}
+
+export interface SyncStatusEvent {
+  state: "ok" | "offline" | "error";
+  message: string;
+  timestamp: number;
 }
 
 export interface SyncResultDto {

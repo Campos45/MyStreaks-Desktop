@@ -1,6 +1,19 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Flame, Plus, Check, Archive, Trash2, X } from "lucide-react";
+import {
+  Flame,
+  Plus,
+  Check,
+  Archive,
+  Trash2,
+  X,
+  Pencil,
+  Calendar,
+  ChevronLeft,
+  ChevronRight,
+  RotateCcw,
+} from "lucide-react";
+import { DATE_LOCALES, TRANSLATIONS, type LangCode } from "../i18n";
 import type { StreakDto, TagDto } from "../types";
 
 const TYPE_LABELS: Record<string, string> = {
@@ -9,41 +22,137 @@ const TYPE_LABELS: Record<string, string> = {
   M: "Mensal",
 };
 
-export default function StreaksView({ tags }: { tags: TagDto[] }) {
+const WEEKDAYS = [
+  { id: 1, label: "Seg" },
+  { id: 2, label: "Ter" },
+  { id: 3, label: "Qua" },
+  { id: 4, label: "Qui" },
+  { id: 5, label: "Sex" },
+  { id: 6, label: "Sáb" },
+  { id: 7, label: "Dom" },
+];
+
+function toDayKey(ms: number): string {
+  const d = new Date(ms);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(
+    d.getDate()
+  ).padStart(2, "0")}`;
+}
+
+export default function StreaksView({
+  tags,
+  lang,
+}: {
+  tags: TagDto[];
+  lang: LangCode;
+}) {
+  const t = TRANSLATIONS[lang];
   const [streaks, setStreaks] = useState<StreakDto[]>([]);
   const [filterType, setFilterType] = useState<"ALL" | "D" | "S" | "M">("ALL");
   const [showArchived, setShowArchived] = useState(false);
-  const [showModal, setShowModal] = useState(false);
 
+  const [showModal, setShowModal] = useState(false);
+  const [editingSyncId, setEditingSyncId] = useState<string | null>(null);
   const [name, setName] = useState("");
   const [streakType, setStreakType] = useState<"D" | "S" | "M">("D");
   const [tag, setTag] = useState("");
+  const [remindTime, setRemindTime] = useState("");
+  const [notifyDays, setNotifyDays] = useState<number[]>([1, 2, 3, 4, 5, 6, 7]);
+
+  const [calendarStreak, setCalendarStreak] = useState<StreakDto | null>(null);
+  const [calMonth, setCalMonth] = useState(() => {
+    const now = new Date();
+    return new Date(now.getFullYear(), now.getMonth(), 1);
+  });
+
+  const [undoItem, setUndoItem] = useState<{ syncId: string; label: string } | null>(
+    null
+  );
 
   const loadStreaks = async () => {
     const data = await invoke<StreakDto[]>("get_streaks", {
       includeArchived: showArchived,
     });
     setStreaks(data);
+    if (calendarStreak) {
+      const updated = data.find((x) => x.sync_id === calendarStreak.sync_id) || null;
+      setCalendarStreak(updated);
+    }
   };
 
   useEffect(() => {
     loadStreaks();
   }, [showArchived]);
 
-  const handleCreate = async (e: React.FormEvent) => {
+  const openCreateModal = () => {
+    setEditingSyncId(null);
+    setName("");
+    setStreakType("D");
+    setTag("");
+    setRemindTime("");
+    setNotifyDays([1, 2, 3, 4, 5, 6, 7]);
+    setShowModal(true);
+  };
+
+  const openEditModal = (s: StreakDto) => {
+    setEditingSyncId(s.sync_id);
+    setName(s.name);
+    setStreakType(s.type);
+    setTag(s.tag ?? "");
+    setRemindTime(
+      s.remind_hour !== null && s.remind_minute !== null
+        ? `${String(s.remind_hour).padStart(2, "0")}:${String(
+            s.remind_minute
+          ).padStart(2, "0")}`
+        : ""
+    );
+    setNotifyDays(
+      s.notify_days && s.notify_days.length > 0
+        ? s.notify_days
+        : [1, 2, 3, 4, 5, 6, 7]
+    );
+    setShowModal(true);
+  };
+
+  const handleSaveModal = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!name.trim()) return;
-    await invoke("create_streak", {
-      input: {
-        name: name.trim(),
-        type: streakType,
-        tag: tag.trim() || null,
-        remind_hour: null,
-        remind_minute: null,
-      },
-    });
-    setName("");
-    setTag("");
+
+    let remind_hour: number | null = null;
+    let remind_minute: number | null = null;
+    if (remindTime.includes(":")) {
+      const [h, m] = remindTime.split(":").map(Number);
+      if (!Number.isNaN(h) && !Number.isNaN(m)) {
+        remind_hour = h;
+        remind_minute = m;
+      }
+    }
+
+    if (editingSyncId) {
+      await invoke("update_streak", {
+        input: {
+          sync_id: editingSyncId,
+          name: name.trim(),
+          type: streakType,
+          tag: tag.trim() || null,
+          remind_hour,
+          remind_minute,
+          notify_days: notifyDays,
+        },
+      });
+    } else {
+      await invoke("create_streak", {
+        input: {
+          name: name.trim(),
+          type: streakType,
+          tag: tag.trim() || null,
+          remind_hour,
+          remind_minute,
+          notify_days: notifyDays,
+        },
+      });
+    }
+
     setShowModal(false);
     await loadStreaks();
   };
@@ -53,33 +162,83 @@ export default function StreaksView({ tags }: { tags: TagDto[] }) {
     await loadStreaks();
   };
 
-  const handleArchive = async (s: StreakDto) => {
-    await invoke("archive_streak", { syncId: s.sync_id, archived: !s.is_archived });
+  const handleTogglePastDate = async (syncId: string, cell: Date) => {
+    const midDay = new Date(
+      cell.getFullYear(),
+      cell.getMonth(),
+      cell.getDate(),
+      12,
+      0,
+      0,
+      0
+    ).getTime();
+    await invoke("toggle_streak_date", { syncId, dateMs: midDay });
     await loadStreaks();
   };
 
-  const handleDelete = async (syncId: string) => {
-    await invoke("delete_streak", { syncId });
+  const handleArchive = async (s: StreakDto) => {
+    await invoke("archive_streak", {
+      syncId: s.sync_id,
+      archived: !s.is_archived,
+    });
+    await loadStreaks();
+  };
+
+  const handleDelete = async (s: StreakDto) => {
+    await invoke("delete_streak", { syncId: s.sync_id });
+    setUndoItem({ syncId: s.sync_id, label: s.name });
+    setTimeout(() => {
+      setUndoItem((cur) => (cur?.syncId === s.sync_id ? null : cur));
+    }, 6000);
+    await loadStreaks();
+  };
+
+  const handleUndoDelete = async () => {
+    if (!undoItem) return;
+    await invoke("restore_deleted", {
+      entityType: "streak",
+      syncId: undoItem.syncId,
+    });
+    setUndoItem(null);
     await loadStreaks();
   };
 
   const getTagColor = (tagName: string | null) => {
     if (!tagName) return "#64748b";
     const found = tags.find(
-      (t) => t.name.toLowerCase() === tagName.toLowerCase() && t.type === "S"
+      (tg) => tg.name.toLowerCase() === tagName.toLowerCase() && tg.type === "S"
     );
     return found?.color || "#6366f1";
   };
 
+  const streakTags = tags.filter((tg) => tg.type === "S");
   const filtered = streaks.filter(
     (s) => filterType === "ALL" || s.type === filterType
   );
+
+  const calCells = useMemo(() => {
+    const year = calMonth.getFullYear();
+    const month = calMonth.getMonth();
+    const first = new Date(year, month, 1);
+    const daysInMonth = new Date(year, month + 1, 0).getDate();
+    const offset = (first.getDay() + 6) % 7;
+    const cells: (Date | null)[] = Array(offset).fill(null);
+    for (let d = 1; d <= daysInMonth; d++) {
+      cells.push(new Date(year, month, d));
+    }
+    return cells;
+  }, [calMonth]);
+
+  const calendarCompletedKeys = useMemo(() => {
+    if (!calendarStreak) return new Set<string>();
+    return new Set(calendarStreak.completed_dates.map(toDayKey));
+  }, [calendarStreak]);
 
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h2 className="text-2xl font-bold text-white">Streaks</h2>
+          <h2 className="text-2xl font-bold text-white">{t.streaks}</h2>
           <p className="text-sm text-slate-400">
             Mantém a consistência diária, semanal e mensal
           </p>
@@ -96,7 +255,7 @@ export default function StreaksView({ tags }: { tags: TagDto[] }) {
             Mostrar arquivadas
           </label>
           <button
-            onClick={() => setShowModal(true)}
+            onClick={openCreateModal}
             className="flex items-center gap-2 rounded-xl bg-orange-600 hover:bg-orange-500 px-4 py-2 text-sm font-medium text-white transition"
           >
             <Plus className="w-4 h-4" />
@@ -106,17 +265,17 @@ export default function StreaksView({ tags }: { tags: TagDto[] }) {
       </div>
 
       <div className="flex gap-2">
-        {(["ALL", "D", "S", "M"] as const).map((t) => (
+        {(["ALL", "D", "S", "M"] as const).map((tp) => (
           <button
-            key={t}
-            onClick={() => setFilterType(t)}
+            key={tp}
+            onClick={() => setFilterType(tp)}
             className={`px-3 py-1.5 rounded-lg text-xs font-medium transition ${
-              filterType === t
+              filterType === tp
                 ? "bg-indigo-600 text-white"
                 : "bg-slate-900 text-slate-400 hover:text-white border border-slate-800"
             }`}
           >
-            {t === "ALL" ? "Todas" : TYPE_LABELS[t]}
+            {tp === "ALL" ? "Todas" : TYPE_LABELS[tp]}
           </button>
         ))}
       </div>
@@ -138,7 +297,7 @@ export default function StreaksView({ tags }: { tags: TagDto[] }) {
             >
               <div className="flex items-start justify-between gap-3">
                 <div className="space-y-1">
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <span className="text-[11px] uppercase tracking-wider px-2 py-0.5 rounded-md bg-slate-800 text-slate-300">
                       {TYPE_LABELS[s.type] ?? s.type}
                     </span>
@@ -148,6 +307,12 @@ export default function StreaksView({ tags }: { tags: TagDto[] }) {
                         style={{ backgroundColor: getTagColor(s.tag) }}
                       >
                         {s.tag}
+                      </span>
+                    )}
+                    {s.remind_hour !== null && s.remind_minute !== null && (
+                      <span className="text-[11px] text-slate-400">
+                        ⏰ {String(s.remind_hour).padStart(2, "0")}:
+                        {String(s.remind_minute).padStart(2, "0")}
                       </span>
                     )}
                   </div>
@@ -174,6 +339,24 @@ export default function StreaksView({ tags }: { tags: TagDto[] }) {
                 </div>
                 <div className="flex items-center gap-1">
                   <button
+                    onClick={() => {
+                      const now = new Date();
+                      setCalMonth(new Date(now.getFullYear(), now.getMonth(), 1));
+                      setCalendarStreak(s);
+                    }}
+                    title="Calendário de histórico"
+                    className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800"
+                  >
+                    <Calendar className="w-4 h-4" />
+                  </button>
+                  <button
+                    onClick={() => openEditModal(s)}
+                    title={t.edit}
+                    className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800"
+                  >
+                    <Pencil className="w-4 h-4" />
+                  </button>
+                  <button
                     onClick={() => handleArchive(s)}
                     title={s.is_archived ? "Desarquivar" : "Arquivar"}
                     className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800"
@@ -181,8 +364,8 @@ export default function StreaksView({ tags }: { tags: TagDto[] }) {
                     <Archive className="w-4 h-4" />
                   </button>
                   <button
-                    onClick={() => handleDelete(s.sync_id)}
-                    title="Eliminar"
+                    onClick={() => handleDelete(s)}
+                    title={t.delete}
                     className="p-1.5 rounded-lg text-slate-400 hover:text-red-400 hover:bg-slate-800"
                   >
                     <Trash2 className="w-4 h-4" />
@@ -194,14 +377,31 @@ export default function StreaksView({ tags }: { tags: TagDto[] }) {
         </div>
       )}
 
+      {undoItem && (
+        <div className="fixed bottom-6 right-6 z-40 flex items-center gap-3 rounded-xl border border-slate-700 bg-slate-900 px-4 py-3 text-xs text-white shadow-xl">
+          <span>
+            "{undoItem.label}" — {t.deletedNotice}
+          </span>
+          <button
+            onClick={handleUndoDelete}
+            className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 px-2.5 py-1 font-medium text-white"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            {t.undo}
+          </button>
+        </div>
+      )}
+
       {showModal && (
         <div className="fixed inset-0 bg-black/70 flex items-center justify-center p-4 z-50">
           <form
-            onSubmit={handleCreate}
+            onSubmit={handleSaveModal}
             className="max-w-md w-full rounded-2xl border border-slate-800 bg-slate-900 p-6 space-y-4"
           >
             <div className="flex items-center justify-between">
-              <h3 className="text-lg font-semibold text-white">Nova Streak</h3>
+              <h3 className="text-lg font-semibold text-white">
+                {editingSyncId ? "Editar Streak" : "Nova Streak"}
+              </h3>
               <button
                 type="button"
                 onClick={() => setShowModal(false)}
@@ -239,11 +439,60 @@ export default function StreaksView({ tags }: { tags: TagDto[] }) {
               <div>
                 <label className="block text-xs text-slate-300 mb-1">Tag (opcional)</label>
                 <input
+                  list="streak-tags-list"
                   value={tag}
                   onChange={(e) => setTag(e.target.value)}
                   placeholder="Ex: Saúde"
                   className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-sm text-white"
                 />
+                <datalist id="streak-tags-list">
+                  {streakTags.map((tg) => (
+                    <option key={tg.sync_id} value={tg.name} />
+                  ))}
+                </datalist>
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs text-slate-300 mb-1">
+                Lembrete diário (opcional)
+              </label>
+              <input
+                type="time"
+                value={remindTime}
+                onChange={(e) => setRemindTime(e.target.value)}
+                className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-sm text-white"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs text-slate-300 mb-1.5">
+                Dias para notificação
+              </label>
+              <div className="flex flex-wrap gap-1.5">
+                {WEEKDAYS.map((wd) => {
+                  const active = notifyDays.includes(wd.id);
+                  return (
+                    <button
+                      type="button"
+                      key={wd.id}
+                      onClick={() =>
+                        setNotifyDays((prev) =>
+                          prev.includes(wd.id)
+                            ? prev.filter((x) => x !== wd.id)
+                            : [...prev, wd.id]
+                        )
+                      }
+                      className={`px-2.5 py-1 rounded-lg text-xs font-medium transition ${
+                        active
+                          ? "bg-indigo-600 text-white"
+                          : "bg-slate-950 border border-slate-800 text-slate-400"
+                      }`}
+                    >
+                      {wd.label}
+                    </button>
+                  );
+                })}
               </div>
             </div>
 
@@ -253,16 +502,93 @@ export default function StreaksView({ tags }: { tags: TagDto[] }) {
                 onClick={() => setShowModal(false)}
                 className="px-4 py-2 rounded-xl text-sm text-slate-400 hover:text-white"
               >
-                Cancelar
+                {t.cancel}
               </button>
               <button
                 type="submit"
                 className="px-4 py-2 rounded-xl bg-orange-600 hover:bg-orange-500 text-sm font-medium text-white"
               >
-                Guardar
+                {t.save}
               </button>
             </div>
           </form>
+        </div>
+      )}
+
+      {calendarStreak && (
+        <div className="fixed inset-0 bg-black/75 flex items-center justify-center p-4 z-50">
+          <div className="max-w-sm w-full rounded-2xl border border-slate-800 bg-slate-900 p-5 space-y-4 shadow-2xl">
+            <div className="flex items-center justify-between">
+              <div>
+                <h3 className="font-semibold text-white">{calendarStreak.name}</h3>
+                <p className="text-xs text-slate-400">
+                  Clica num dia para marcar/desmarcar histórico
+                </p>
+              </div>
+              <button
+                onClick={() => setCalendarStreak(null)}
+                className="text-slate-400 hover:text-white"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="flex items-center justify-between">
+              <button
+                onClick={() =>
+                  setCalMonth(
+                    new Date(calMonth.getFullYear(), calMonth.getMonth() - 1, 1)
+                  )
+                }
+                className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800"
+              >
+                <ChevronLeft className="w-4 h-4" />
+              </button>
+              <span className="text-sm font-semibold text-white capitalize">
+                {calMonth.toLocaleDateString(DATE_LOCALES[lang], {
+                  month: "long",
+                  year: "numeric",
+                })}
+              </span>
+              <button
+                onClick={() =>
+                  setCalMonth(
+                    new Date(calMonth.getFullYear(), calMonth.getMonth() + 1, 1)
+                  )
+                }
+                className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800"
+              >
+                <ChevronRight className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-7 gap-1 text-center text-[11px] text-slate-500 font-medium">
+              {["S", "T", "Q", "Q", "S", "S", "D"].map((d, i) => (
+                <div key={i}>{d}</div>
+              ))}
+            </div>
+
+            <div className="grid grid-cols-7 gap-1">
+              {calCells.map((cell, idx) => {
+                if (!cell) return <div key={idx} />;
+                const key = toDayKey(cell.getTime());
+                const done = calendarCompletedKeys.has(key);
+                return (
+                  <button
+                    key={key}
+                    onClick={() => handleTogglePastDate(calendarStreak.sync_id, cell)}
+                    className={`h-9 rounded-xl text-xs font-medium transition ${
+                      done
+                        ? "bg-emerald-600 text-white"
+                        : "bg-slate-950 text-slate-300 hover:bg-slate-800 border border-slate-800"
+                    }`}
+                  >
+                    {cell.getDate()}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
         </div>
       )}
     </div>

@@ -1,5 +1,5 @@
-use crate::commands::AppState;
-use chrono::{Local, Timelike};
+use crate::commands::{self, AppState};
+use chrono::{Datelike, Local, Timelike};
 use std::collections::HashSet;
 use std::thread;
 use std::time::Duration;
@@ -18,29 +18,58 @@ pub fn start_notification_scheduler(app: AppHandle) {
             let now_ms = now.timestamp_millis();
             let cur_hour = now.hour() as i32;
             let cur_min = now.minute() as i32;
+            let weekday_num = now.weekday().number_from_monday() as i32;
+            let day_of_month = now.day() as i32;
             let minute_bucket = now.format("%Y-%m-%d %H:%M").to_string();
 
             let mut to_notify: Vec<(String, String, String)> = Vec::new();
 
             if let Ok(guard) = state.db.lock() {
                 if let Some(conn) = guard.as_ref() {
-                    // 1. Check Streak daily reminders matching current hour:minute
+                    // 1. Check Streak reminders matching current hour:minute, notify_days, and not yet completed
                     if let Ok(mut stmt) = conn.prepare(
-                        "SELECT sync_id, name FROM streaks
+                        "SELECT sync_id, name, type, completed_dates_json, notify_days_json FROM streaks
                          WHERE deleted_at IS NULL AND is_archived = 0
                            AND remind_hour = ?1 AND remind_minute = ?2",
                     ) {
                         if let Ok(rows) = stmt.query_map([cur_hour, cur_min], |r| {
-                            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, String>(2)?,
+                                r.get::<_, String>(3)?,
+                                r.get::<_, String>(4)?,
+                            ))
                         }) {
-                            for row in rows.flatten() {
-                                let key = format!("streak:{}:{}", row.0, minute_bucket);
+                            for (sync_id, name, stype, completed_json, notify_json) in rows.flatten() {
+                                let notify_days: Vec<i32> =
+                                    serde_json::from_str(&notify_json).unwrap_or_default();
+                                if !notify_days.is_empty() {
+                                    let target_day = if stype == "M" {
+                                        day_of_month
+                                    } else {
+                                        weekday_num
+                                    };
+                                    if !notify_days.contains(&target_day) {
+                                        continue;
+                                    }
+                                }
+
+                                let completed_dates: Vec<i64> =
+                                    serde_json::from_str(&completed_json).unwrap_or_default();
+                                let (_, is_done) =
+                                    commands::compute_streak_metrics(&completed_dates, &stype);
+                                if is_done {
+                                    continue;
+                                }
+
+                                let key = format!("streak:{}:{}", sync_id, minute_bucket);
                                 if !sent_keys.contains(&key) {
                                     sent_keys.insert(key);
                                     to_notify.push((
                                         "Lembrete de Streak 🔥".to_string(),
-                                        row.1,
-                                        row.0,
+                                        name,
+                                        sync_id,
                                     ));
                                 }
                             }

@@ -16,6 +16,12 @@ struct GoogleTokenResponse {
     error_description: Option<String>,
 }
 
+pub struct OAuthCodeResult {
+    pub code: String,
+    pub code_verifier: String,
+    pub redirect_uri: String,
+}
+
 fn random_url_safe(len: usize) -> String {
     let mut bytes = vec![0u8; len];
     rand::thread_rng().fill_bytes(&mut bytes);
@@ -74,10 +80,7 @@ fn parse_callback_query(request_str: &str) -> Result<(String, String), String> {
     ))
 }
 
-pub fn run_google_loopback_oauth(
-    client_id: &str,
-    client_secret: Option<&str>,
-) -> Result<String, String> {
+pub fn run_google_loopback_pkce_code(client_id: &str) -> Result<OAuthCodeResult, String> {
     let client_id = client_id.trim();
     if client_id.is_empty() {
         return Err("Google Client ID é obrigatório.".into());
@@ -157,11 +160,25 @@ pub fn run_google_loopback_oauth(
         return Err("Falha de segurança: OAuth state inválido.".into());
     }
 
+    Ok(OAuthCodeResult {
+        code,
+        code_verifier,
+        redirect_uri,
+    })
+}
+
+pub fn run_google_loopback_oauth(
+    client_id: &str,
+    client_secret: Option<&str>,
+) -> Result<String, String> {
+    let client_id = client_id.trim();
+    let pkce = run_google_loopback_pkce_code(client_id)?;
+
     let mut form = vec![
-        ("code", code.as_str()),
+        ("code", pkce.code.as_str()),
         ("client_id", client_id),
-        ("redirect_uri", redirect_uri.as_str()),
-        ("code_verifier", code_verifier.as_str()),
+        ("redirect_uri", pkce.redirect_uri.as_str()),
+        ("code_verifier", pkce.code_verifier.as_str()),
         ("grant_type", "authorization_code"),
     ];
     if let Some(secret) = client_secret.map(str::trim).filter(|s| !s.is_empty()) {

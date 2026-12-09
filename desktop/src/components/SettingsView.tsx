@@ -20,16 +20,24 @@ import {
   Moon,
   Globe,
   X,
+  Plus,
+  Pencil,
+  Trash2,
+  MonitorSmartphone,
+  RotateCcw,
+  Shield,
 } from "lucide-react";
-import { LANGUAGES, TRANSLATIONS, type LangCode } from "../i18n";
+import { DATE_LOCALES, LANGUAGES, TRANSLATIONS, type LangCode } from "../i18n";
 import type {
   AppLogDto,
   BackupSlotDto,
+  DeviceDto,
   ImportSummary,
   MedalDto,
   SyncConfigDto,
   SyncResultDto,
   TagDto,
+  TrashItemDto,
 } from "../types";
 
 export default function SettingsView({
@@ -40,6 +48,9 @@ export default function SettingsView({
   onToggleDarkMode,
   lang,
   onChangeLang,
+  autoLockMinutes,
+  onChangeAutoLockMinutes,
+  onOpenAdoptKey,
 }: {
   tags: TagDto[];
   onImported: () => Promise<void>;
@@ -48,6 +59,9 @@ export default function SettingsView({
   onToggleDarkMode: () => void;
   lang: LangCode;
   onChangeLang: (l: LangCode) => void;
+  autoLockMinutes: number;
+  onChangeAutoLockMinutes: (mins: number) => void;
+  onOpenAdoptKey: () => void;
 }) {
   const [importing, setImporting] = useState(false);
   const [summary, setSummary] = useState<ImportSummary | null>(null);
@@ -60,20 +74,34 @@ export default function SettingsView({
   const [pwError, setPwError] = useState<string | null>(null);
   const [changingPw, setChangingPw] = useState(false);
   const [autostart, setAutostart] = useState(false);
+  const [autoUnlock, setAutoUnlock] = useState(true);
   const [exportMsg, setExportMsg] = useState<string | null>(null);
 
   const [syncCfg, setSyncCfg] = useState<SyncConfigDto | null>(null);
   const [serverUrl, setServerUrl] = useState("");
   const [googleClientId, setGoogleClientId] = useState("");
   const [googleClientSecret, setGoogleClientSecret] = useState("");
+  const [showAdvancedOAuth, setShowAdvancedOAuth] = useState(false);
   const [oauthPending, setOauthPending] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [syncMsg, setSyncMsg] = useState<string | null>(null);
   const [backupSlots, setBackupSlots] = useState<BackupSlotDto[]>([]);
+  const [restoringSlot, setRestoringSlot] = useState<number | null>(null);
+
   const [medals, setMedals] = useState<MedalDto[] | null>(null);
   const [logs, setLogs] = useState<AppLogDto[] | null>(null);
+  const [devices, setDevices] = useState<DeviceDto[] | null>(null);
+  const [trashItems, setTrashItems] = useState<TrashItemDto[] | null>(null);
+
+  // Tag modal state
+  const [showTagModal, setShowTagModal] = useState(false);
+  const [editingTag, setEditingTag] = useState<TagDto | null>(null);
+  const [tagName, setTagName] = useState("");
+  const [tagColor, setTagColor] = useState("#6366f1");
+  const [tagType, setTagType] = useState<"S" | "T" | "L">("T");
 
   const t = TRANSLATIONS[lang];
+  const locale = DATE_LOCALES[lang];
 
   const openMedals = async () => {
     const data = await invoke<MedalDto[]>("get_medals");
@@ -85,10 +113,29 @@ export default function SettingsView({
     setLogs(data);
   };
 
+  const openDevices = async () => {
+    setError(null);
+    try {
+      const list = await invoke<DeviceDto[]>("list_devices");
+      setDevices(list);
+    } catch (err) {
+      setError(String(err));
+    }
+  };
+
+  const openTrash = async () => {
+    const items = await invoke<TrashItemDto[]>("get_trash_items");
+    setTrashItems(items);
+  };
+
   const loadSyncState = async () => {
     try {
-      const cfg = await invoke<SyncConfigDto>("get_sync_config");
+      const [cfg, au] = await Promise.all([
+        invoke<SyncConfigDto>("get_sync_config"),
+        invoke<boolean>("get_auto_unlock_enabled").catch(() => true),
+      ]);
       setSyncCfg(cfg);
+      setAutoUnlock(au);
       setServerUrl(cfg.server_url);
       if (cfg.google_client_id) setGoogleClientId(cfg.google_client_id);
       if (cfg.is_authenticated) {
@@ -117,13 +164,14 @@ export default function SettingsView({
     try {
       const cfg = await invoke<SyncConfigDto>("login_google_oauth", {
         serverUrl,
-        googleClientId,
+        googleClientId: googleClientId.trim() || null,
         googleClientSecret: googleClientSecret.trim() || null,
         deviceName: navigator.platform || "Desktop",
       });
       setSyncCfg(cfg);
       setGoogleClientSecret("");
       setSyncMsg(`Autenticado como ${cfg.email}`);
+      await onImported();
       await loadSyncState();
     } catch (err) {
       setError(String(err));
@@ -168,6 +216,77 @@ export default function SettingsView({
     }
   };
 
+  const handleRestoreSlot = async (slotNum: number) => {
+    setError(null);
+    setRestoringSlot(slotNum);
+    try {
+      const count = await invoke<number>("restore_server_backup_slot", {
+        slot: slotNum,
+      });
+      setSyncMsg(`Backup #${slotNum} restaurado (${count} registos).`);
+      await onImported();
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setRestoringSlot(null);
+    }
+  };
+
+  const handleRevokeDevice = async (deviceId: string) => {
+    setError(null);
+    try {
+      await invoke("revoke_device", { deviceId });
+      await openDevices();
+    } catch (err) {
+      setError(String(err));
+    }
+  };
+
+  const handleRestoreTrashItem = async (item: TrashItemDto) => {
+    await invoke("restore_deleted", {
+      entityType: item.entity_type,
+      syncId: item.sync_id,
+    });
+    await openTrash();
+    await onImported();
+  };
+
+  const openNewTagModal = () => {
+    setEditingTag(null);
+    setTagName("");
+    setTagColor("#6366f1");
+    setTagType("T");
+    setShowTagModal(true);
+  };
+
+  const openEditTagModal = (tg: TagDto) => {
+    setEditingTag(tg);
+    setTagName(tg.name);
+    setTagColor(tg.color || "#6366f1");
+    setTagType((tg.type as "S" | "T" | "L") || "T");
+    setShowTagModal(true);
+  };
+
+  const handleSaveTag = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!tagName.trim()) return;
+    await invoke("upsert_tag", {
+      input: {
+        sync_id: editingTag?.sync_id ?? null,
+        name: tagName.trim(),
+        color: tagColor,
+        type: tagType,
+      },
+    });
+    setShowTagModal(false);
+    await onImported();
+  };
+
+  const handleDeleteTag = async (syncId: string) => {
+    await invoke("delete_tag", { syncId });
+    await onImported();
+  };
+
   const handleToggleAutostart = async () => {
     try {
       if (autostart) {
@@ -180,6 +299,12 @@ export default function SettingsView({
     } catch (err) {
       setError(String(err));
     }
+  };
+
+  const handleToggleAutoUnlock = async () => {
+    const next = !autoUnlock;
+    await invoke("set_auto_unlock_enabled", { enabled: next });
+    setAutoUnlock(next);
   };
 
   const handleExportJson = async () => {
@@ -250,6 +375,8 @@ export default function SettingsView({
     }
   };
 
+  const isPlainHttp = serverUrl.trim().toLowerCase().startsWith("http://");
+
   return (
     <div className="space-y-6 max-w-2xl">
       <div>
@@ -259,7 +386,7 @@ export default function SettingsView({
         </p>
       </div>
 
-      {/* Appearance, Language, Medals & Logs */}
+      {/* Appearance, Language, Medals, Logs & Trash */}
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
         <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-4 flex items-center justify-between">
           <div className="flex items-center gap-2.5">
@@ -317,14 +444,26 @@ export default function SettingsView({
             <div className="text-xs text-slate-400">Histórico de ações recentes</div>
           </div>
         </button>
+
+        <button
+          onClick={openTrash}
+          className="sm:col-span-2 rounded-2xl border border-slate-800 bg-slate-900/70 hover:border-red-500/40 p-4 flex items-center gap-3 text-left transition"
+        >
+          <Trash2 className="w-5 h-5 text-slate-400" />
+          <div>
+            <div className="text-sm font-semibold text-white">{t.trash}</div>
+            <div className="text-xs text-slate-400">
+              Recuperar streaks, tarefas e notas eliminadas
+            </div>
+          </div>
+        </button>
       </div>
 
+      {/* JSON Backup */}
       <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5 space-y-3">
-        <h3 className="font-semibold text-white">Importar Backup Android (.json)</h3>
+        <h3 className="font-semibold text-white">Backup Android (.json)</h3>
         <p className="text-xs text-slate-400">
-          Importa o ficheiro <code>MyStreaks_Backup.json</code> gerado na app Android.
-          Os registos recebem <code>sync_id</code> determinísticos para evitar duplicados quando
-          ligares a sincronização na Fase 2.
+          Importa ou exporta <code>MyStreaks_Backup.json</code> compatível com a app Android.
         </p>
 
         <div className="flex flex-wrap gap-2.5">
@@ -372,25 +511,52 @@ export default function SettingsView({
         )}
       </div>
 
+      {/* Tags CRUD */}
       <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5 space-y-3">
-        <h3 className="font-semibold text-white">Tags ({tags.length})</h3>
+        <div className="flex items-center justify-between">
+          <h3 className="font-semibold text-white">Tags ({tags.length})</h3>
+          <button
+            onClick={openNewTagModal}
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-xs font-medium text-white"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            Nova Tag
+          </button>
+        </div>
         {tags.length === 0 ? (
           <p className="text-xs text-slate-500">Sem tags registadas.</p>
         ) : (
           <div className="flex flex-wrap gap-2">
-            {tags.map((t) => (
-              <span
-                key={t.sync_id}
-                className="text-xs px-2.5 py-1 rounded-lg text-white font-medium"
-                style={{ backgroundColor: t.color || "#64748b" }}
+            {tags.map((tg) => (
+              <div
+                key={tg.sync_id}
+                className="inline-flex items-center gap-1.5 text-xs px-2.5 py-1 rounded-lg text-white font-medium"
+                style={{ backgroundColor: tg.color || "#64748b" }}
               >
-                {t.name} ({t.type})
-              </span>
+                <span>
+                  {tg.name} ({tg.type})
+                </span>
+                <button
+                  onClick={() => openEditTagModal(tg)}
+                  title={t.edit}
+                  className="opacity-80 hover:opacity-100"
+                >
+                  <Pencil className="w-3 h-3" />
+                </button>
+                <button
+                  onClick={() => handleDeleteTag(tg.sync_id)}
+                  title={t.delete}
+                  className="opacity-80 hover:opacity-100"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              </div>
             ))}
           </div>
         )}
       </div>
 
+      {/* E2EE Sync */}
       <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5 space-y-4">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2 text-white font-semibold">
@@ -404,6 +570,18 @@ export default function SettingsView({
           )}
         </div>
 
+        {syncCfg?.key_bundle_conflict && (
+          <div className="rounded-xl bg-amber-500/15 border border-amber-500/40 p-3 text-xs text-amber-200 flex items-center justify-between gap-3">
+            <span>{t.keyConflictTitle}</span>
+            <button
+              onClick={onOpenAdoptKey}
+              className="shrink-0 px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white font-medium"
+            >
+              {t.adoptServerKey}
+            </button>
+          </div>
+        )}
+
         <form onSubmit={handleGoogleOAuth} className="space-y-2.5">
           <input
             value={serverUrl}
@@ -412,33 +590,50 @@ export default function SettingsView({
             className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-xs text-white"
             required
           />
+          {isPlainHttp && (
+            <div className="text-[11px] text-amber-400 flex items-center gap-1.5">
+              <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+              Ligação HTTP — recomendada apenas dentro da tua rede VPN Tailscale.
+            </div>
+          )}
+
           {!syncCfg?.is_authenticated && (
             <>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                <input
-                  value={googleClientId}
-                  onChange={(e) => setGoogleClientId(e.target.value)}
-                  placeholder="Google Client ID (Desktop OAuth)"
-                  className="rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-xs text-white"
-                  required
-                />
-                <input
-                  type="password"
-                  value={googleClientSecret}
-                  onChange={(e) => setGoogleClientSecret(e.target.value)}
-                  placeholder="Client Secret (se exigido pela Google)"
-                  className="rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-xs text-white"
-                />
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <button
+                  type="submit"
+                  disabled={oauthPending}
+                  className="rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 px-4 py-2 text-xs font-medium text-white"
+                >
+                  {oauthPending
+                    ? "A aguardar login no browser..."
+                    : "Entrar com Google (Browser)"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowAdvancedOAuth((v) => !v)}
+                  className="text-[11px] text-slate-400 hover:text-slate-200 underline"
+                >
+                  {showAdvancedOAuth ? "Ocultar avançado" : "Avançado (opcional)"}
+                </button>
               </div>
-              <button
-                type="submit"
-                disabled={oauthPending}
-                className="rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 px-4 py-2 text-xs font-medium text-white"
-              >
-                {oauthPending
-                  ? "A aguardar login no browser..."
-                  : "Entrar com Google (Browser)"}
-              </button>
+              {showAdvancedOAuth && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
+                  <input
+                    value={googleClientId}
+                    onChange={(e) => setGoogleClientId(e.target.value)}
+                    placeholder="Google Client ID (opcional — obtido do servidor)"
+                    className="rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-xs text-white"
+                  />
+                  <input
+                    type="password"
+                    value={googleClientSecret}
+                    onChange={(e) => setGoogleClientSecret(e.target.value)}
+                    placeholder="Client Secret (opcional — gerido pelo servidor)"
+                    className="rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-xs text-white"
+                  />
+                </div>
+              )}
             </>
           )}
         </form>
@@ -452,7 +647,7 @@ export default function SettingsView({
                 className="flex items-center gap-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 px-4 py-2 text-xs font-medium text-white"
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${syncing ? "animate-spin" : ""}`} />
-                {syncing ? "A sincronizar..." : "Sincronizar Agora"}
+                {syncing ? "A sincronizar..." : t.syncNow}
               </button>
               <button
                 onClick={handleRunServerBackup}
@@ -460,6 +655,13 @@ export default function SettingsView({
               >
                 <HardDrive className="w-3.5 h-3.5" />
                 Forçar Backup no Servidor
+              </button>
+              <button
+                onClick={openDevices}
+                className="flex items-center gap-2 rounded-xl bg-slate-800 hover:bg-slate-700 px-3 py-2 text-xs font-medium text-white"
+              >
+                <MonitorSmartphone className="w-3.5 h-3.5" />
+                {t.devicesTitle}
               </button>
               <button
                 onClick={handleLogoutSync}
@@ -471,20 +673,31 @@ export default function SettingsView({
             </div>
 
             {backupSlots.length > 0 && (
-              <div className="grid grid-cols-3 gap-2 pt-1">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-1">
                 {backupSlots.map((slot) => (
                   <div
                     key={slot.slot}
-                    className="rounded-xl border border-slate-800 bg-slate-950/60 p-2.5 text-[11px]"
+                    className="rounded-xl border border-slate-800 bg-slate-950/60 p-2.5 text-[11px] flex flex-col justify-between gap-2"
                   >
-                    <div className="font-semibold text-white">Backup #{slot.slot}</div>
-                    <div className={slot.sha256Valid ? "text-emerald-400" : "text-slate-500"}>
-                      {slot.exists
-                        ? slot.sha256Valid
-                          ? `SHA-256 OK (${Math.round(slot.sizeBytes / 1024)} KB)`
-                          : "SHA-256 Inválido"
-                        : "Vazio"}
+                    <div>
+                      <div className="font-semibold text-white">Backup #{slot.slot}</div>
+                      <div className={slot.sha256Valid ? "text-emerald-400" : "text-slate-500"}>
+                        {slot.exists
+                          ? slot.sha256Valid
+                            ? `SHA-256 OK (${Math.round(slot.sizeBytes / 1024)} KB)`
+                            : "SHA-256 Inválido"
+                          : "Vazio"}
+                      </div>
                     </div>
+                    {slot.exists && slot.sha256Valid && (
+                      <button
+                        onClick={() => handleRestoreSlot(slot.slot)}
+                        disabled={restoringSlot === slot.slot}
+                        className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-indigo-600 text-white text-[11px] font-medium transition"
+                      >
+                        {restoringSlot === slot.slot ? "..." : t.restoreSlot}
+                      </button>
+                    )}
                   </div>
                 ))}
               </div>
@@ -499,6 +712,7 @@ export default function SettingsView({
         )}
       </div>
 
+      {/* Master Password */}
       <form
         onSubmit={handleChangePassword}
         className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5 space-y-3"
@@ -557,6 +771,7 @@ export default function SettingsView({
         </button>
       </form>
 
+      {/* Autostart */}
       <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5 flex items-center justify-between">
         <div className="flex items-center gap-3">
           <Power className="w-4 h-4 text-indigo-400" />
@@ -579,22 +794,223 @@ export default function SettingsView({
         </button>
       </div>
 
-      <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5 flex items-center justify-between">
-        <div>
-          <h3 className="font-semibold text-white">Segurança do Cofre</h3>
-          <p className="text-xs text-slate-400">
-            Limpa a chave em cache do Cofre do SO e exige a Master Password novamente.
-          </p>
+      {/* Vault Security: Auto-unlock, Auto-lock & Lock Now */}
+      <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5 space-y-4">
+        <div className="flex items-center gap-2 text-white font-semibold">
+          <Shield className="w-4 h-4 text-indigo-400" />
+          <h3>Segurança do Cofre</h3>
         </div>
-        <button
-          onClick={onLock}
-          className="flex items-center gap-2 rounded-xl bg-slate-800 hover:bg-slate-700 px-4 py-2 text-xs font-medium text-white transition"
-        >
-          <Lock className="w-4 h-4" />
-          Bloquear Agora
-        </button>
+
+        <div className="flex items-center justify-between">
+          <div>
+            <div className="text-sm font-medium text-white">{t.autoUnlockLabel}</div>
+            <p className="text-xs text-slate-400">
+              Guarda a chave no Keyring do Sistema Operativo entre sessões.
+            </p>
+          </div>
+          <button
+            onClick={handleToggleAutoUnlock}
+            className={`px-4 py-2 rounded-xl text-xs font-medium transition ${
+              autoUnlock
+                ? "bg-emerald-600 hover:bg-emerald-500 text-white"
+                : "bg-slate-800 hover:bg-slate-700 text-slate-300"
+            }`}
+          >
+            {autoUnlock ? "Ativado" : "Desativado"}
+          </button>
+        </div>
+
+        <div className="flex items-center justify-between">
+          <span className="text-sm font-medium text-white">{t.autoLockLabel}</span>
+          <select
+            value={autoLockMinutes}
+            onChange={(e) => onChangeAutoLockMinutes(Number(e.target.value))}
+            className="rounded-xl bg-slate-950 border border-slate-800 px-3 py-1.5 text-xs text-white"
+          >
+            <option value={0}>{t.never}</option>
+            <option value={5}>5 {t.minutes}</option>
+            <option value={15}>15 {t.minutes}</option>
+            <option value={30}>30 {t.minutes}</option>
+            <option value={60}>60 {t.minutes}</option>
+          </select>
+        </div>
+
+        <div className="flex items-center justify-between pt-2 border-t border-slate-800">
+          <p className="text-xs text-slate-400">
+            Bloqueia o cofre imediatamente e limpa a chave em memória.
+          </p>
+          <button
+            onClick={onLock}
+            className="flex items-center gap-2 rounded-xl bg-slate-800 hover:bg-slate-700 px-4 py-2 text-xs font-medium text-white transition"
+          >
+            <Lock className="w-4 h-4" />
+            Bloquear Agora
+          </button>
+        </div>
       </div>
 
+      {/* Tag Create/Edit Modal */}
+      {showTagModal && (
+        <div className="fixed inset-0 bg-black/75 flex items-center justify-center p-4 z-50">
+          <form
+            onSubmit={handleSaveTag}
+            className="max-w-sm w-full rounded-2xl border border-slate-800 bg-slate-900 p-5 space-y-4"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-semibold text-white">
+                {editingTag ? "Editar Tag" : "Nova Tag"}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowTagModal(false)}
+                className="text-slate-400 hover:text-white"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <input
+              value={tagName}
+              onChange={(e) => setTagName(e.target.value)}
+              placeholder="Nome da Tag"
+              className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-sm text-white"
+              required
+              autoFocus
+            />
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs text-slate-400 mb-1">Área</label>
+                <select
+                  value={tagType}
+                  onChange={(e) => setTagType(e.target.value as "S" | "T" | "L")}
+                  className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-xs text-white"
+                >
+                  <option value="S">Streaks (S)</option>
+                  <option value="T">Tarefas (T)</option>
+                  <option value="L">Listas (L)</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs text-slate-400 mb-1">Cor</label>
+                <input
+                  type="color"
+                  value={tagColor}
+                  onChange={(e) => setTagColor(e.target.value)}
+                  className="w-full h-9 rounded-xl bg-slate-950 border border-slate-800 p-1 cursor-pointer"
+                />
+              </div>
+            </div>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setShowTagModal(false)}
+                className="px-3 py-2 rounded-xl text-xs text-slate-400 hover:text-white"
+              >
+                {t.cancel}
+              </button>
+              <button
+                type="submit"
+                className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-xs font-medium text-white"
+              >
+                {t.save}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Devices Modal */}
+      {devices && (
+        <div className="fixed inset-0 bg-black/75 flex items-center justify-center p-4 z-50">
+          <div className="max-w-lg w-full max-h-[80vh] flex flex-col rounded-2xl border border-slate-800 bg-slate-900 shadow-2xl">
+            <div className="p-5 border-b border-slate-800 flex items-center justify-between">
+              <div className="flex items-center gap-2 text-white font-semibold">
+                <MonitorSmartphone className="w-5 h-5 text-indigo-400" />
+                <h3>{t.devicesTitle}</h3>
+              </div>
+              <button onClick={() => setDevices(null)} className="text-slate-400 hover:text-white">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <div className="p-5 overflow-y-auto space-y-2.5">
+              {devices.length === 0 ? (
+                <p className="text-xs text-slate-500">Nenhum dispositivo ativo.</p>
+              ) : (
+                devices.map((d) => (
+                  <div
+                    key={d.id}
+                    className="rounded-xl border border-slate-800 bg-slate-950/60 px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs"
+                  >
+                    <div>
+                      <div className="font-semibold text-white">{d.deviceName}</div>
+                      <div className="text-[11px] text-slate-400">
+                        Sessão criada:{" "}
+                        {new Date(d.createdAt).toLocaleDateString(locale)}
+                      </div>
+                    </div>
+                    <button
+                      onClick={() => handleRevokeDevice(d.id)}
+                      className="px-3 py-1.5 rounded-lg bg-red-600/20 hover:bg-red-600 text-red-300 hover:text-white transition"
+                    >
+                      {t.revokeDevice}
+                    </button>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Trash Modal */}
+      {trashItems && (
+        <div className="fixed inset-0 bg-black/75 flex items-center justify-center p-4 z-50">
+          <div className="max-w-lg w-full max-h-[80vh] flex flex-col rounded-2xl border border-slate-800 bg-slate-900 shadow-2xl">
+            <div className="p-5 border-b border-slate-800 flex items-center justify-between">
+              <div className="flex items-center gap-2 text-white font-semibold">
+                <Trash2 className="w-5 h-5 text-red-400" />
+                <h3>{t.trash}</h3>
+              </div>
+              <button
+                onClick={() => setTrashItems(null)}
+                className="text-slate-400 hover:text-white"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <div className="p-5 overflow-y-auto space-y-2.5">
+              {trashItems.length === 0 ? (
+                <p className="text-xs text-slate-500">{t.emptyTrash}</p>
+              ) : (
+                trashItems.map((item) => (
+                  <div
+                    key={`${item.entity_type}-${item.sync_id}`}
+                    className="rounded-xl border border-slate-800 bg-slate-950/60 px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs"
+                  >
+                    <div>
+                      <span className="px-1.5 py-0.5 rounded bg-slate-800 text-[10px] font-mono text-indigo-300 mr-2 uppercase">
+                        {item.entity_type}
+                      </span>
+                      <span className="text-white font-medium">{item.label}</span>
+                      <div className="text-[11px] text-slate-500 mt-0.5">
+                        {new Date(item.deleted_at).toLocaleString(locale)}
+                      </div>
+                    </div>
+                    <button
+                      onClick={() => handleRestoreTrashItem(item)}
+                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      {t.restore}
+                    </button>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Medals Modal */}
       {medals && (
         <div className="fixed inset-0 bg-black/75 flex items-center justify-center p-4 z-50">
           <div className="max-w-2xl w-full max-h-[85vh] flex flex-col rounded-2xl border border-slate-800 bg-slate-900 shadow-2xl">
@@ -632,6 +1048,7 @@ export default function SettingsView({
         </div>
       )}
 
+      {/* Logs Modal */}
       {logs && (
         <div className="fixed inset-0 bg-black/75 flex items-center justify-center p-4 z-50">
           <div className="max-w-2xl w-full max-h-[85vh] flex flex-col rounded-2xl border border-slate-800 bg-slate-900 shadow-2xl">
@@ -660,7 +1077,7 @@ export default function SettingsView({
                       <span className="text-slate-200">{l.message}</span>
                     </div>
                     <span className="text-[11px] text-slate-500 shrink-0">
-                      {new Date(l.created_at).toLocaleString("pt-PT")}
+                      {new Date(l.created_at).toLocaleString(locale)}
                     </span>
                   </div>
                 ))

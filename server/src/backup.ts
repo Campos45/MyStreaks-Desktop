@@ -37,7 +37,14 @@ export async function runBackupForUser(userId: string): Promise<{ sha256: string
     throw new Error("Utilizador não encontrado.");
   }
 
-  const recordsRes = await pool.query(
+  const recordsRes = await pool.query<{
+    entity_type: string;
+    sync_id: string;
+    revision: string;
+    ciphertext_b64: string;
+    updated_at: string;
+    deleted_at: string | null;
+  }>(
     `SELECT entity_type, sync_id, revision, ciphertext_b64, updated_at, deleted_at
      FROM encrypted_records
      WHERE user_id = $1
@@ -45,12 +52,21 @@ export async function runBackupForUser(userId: string): Promise<{ sha256: string
     [userId]
   );
 
+  const normalizedRecords = recordsRes.rows.map((r) => ({
+    entity_type: r.entity_type,
+    sync_id: r.sync_id,
+    revision: Number(r.revision),
+    ciphertext_b64: r.ciphertext_b64,
+    updated_at: Number(r.updated_at),
+    deleted_at: r.deleted_at !== null ? Number(r.deleted_at) : null,
+  }));
+
   const snapshot = {
     version: 1,
     exportedAt: new Date().toISOString(),
     userId,
     nextRevision: Number(userRes.rows[0].next_revision),
-    records: recordsRes.rows,
+    records: normalizedRecords,
   };
 
   const json = JSON.stringify(snapshot, null, 2);
@@ -132,4 +148,33 @@ export async function getUserBackupStatus(userId: string): Promise<BackupSlotInf
   }
 
   return slots;
+}
+
+export async function getBackupSlotContent(
+  userId: string,
+  slot: number
+): Promise<{ slot: number; sha256: string; snapshot: unknown }> {
+  if (![1, 2, 3].includes(slot)) {
+    throw new Error("Slot de backup inválido (esperado 1, 2 ou 3).");
+  }
+  const userDir = path.join(getBackupBaseDir(), `user_${userId}`);
+  const dataFile = path.join(userDir, `backup_${slot}.json`);
+  const hashFile = path.join(userDir, `backup_${slot}.json.sha256`);
+
+  if (!(await fileExists(dataFile))) {
+    throw new Error(`Backup slot #${slot} não encontrado.`);
+  }
+  const content = await fs.readFile(dataFile, "utf8");
+  const actualHash = sha256Hex(content);
+  if (await fileExists(hashFile)) {
+    const storedHash = (await fs.readFile(hashFile, "utf8")).trim();
+    if (actualHash !== storedHash) {
+      throw new Error(`Checksum SHA-256 inválido no slot #${slot}.`);
+    }
+  }
+  return {
+    slot,
+    sha256: actualHash,
+    snapshot: JSON.parse(content),
+  };
 }

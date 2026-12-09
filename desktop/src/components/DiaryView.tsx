@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { ChevronLeft, ChevronRight, Save, CheckCircle2, Check } from "lucide-react";
+import { DATE_LOCALES, TRANSLATIONS, type LangCode } from "../i18n";
 import type { DiaryEntryDto, TaskDto } from "../types";
 
 const MOODS = ["😄", "🙂", "😐", "😔", "😤", "😴"];
@@ -12,15 +13,18 @@ function toIsoDate(d: Date): string {
   return `${y}-${m}-${day}`;
 }
 
-export default function DiaryView() {
+export default function DiaryView({ lang }: { lang: LangCode }) {
+  const t = TRANSLATIONS[lang];
   const [currentMonth, setCurrentMonth] = useState(() => {
     const now = new Date();
     return new Date(now.getFullYear(), now.getMonth(), 1);
   });
   const [selectedDate, setSelectedDate] = useState<Date>(() => new Date());
   const [monthEntryDates, setMonthEntryDates] = useState<Set<string>>(new Set());
+  const [monthTaskDates, setMonthTaskDates] = useState<Set<string>>(new Set());
   const [content, setContent] = useState("");
   const [mood, setMood] = useState<string | null>(null);
+  const [dirty, setDirty] = useState(false);
   const [dayTasks, setDayTasks] = useState<TaskDto[]>([]);
   const [savedBanner, setSavedBanner] = useState(false);
 
@@ -29,9 +33,40 @@ export default function DiaryView() {
     currentMonth.getMonth() + 1
   ).padStart(2, "0")}`;
 
-  const loadMonthDates = async () => {
-    const dates = await invoke<string[]>("get_diary_month_dates", { yearMonth });
+  // Refs allow auto-save on unmount / date change without stale closures
+  const latestRef = useRef({ iso: selectedIso, content, mood, dirty });
+  latestRef.current = { iso: selectedIso, content, mood, dirty };
+
+  const loadMonthIndicators = async () => {
+    const startMs = new Date(
+      currentMonth.getFullYear(),
+      currentMonth.getMonth(),
+      1,
+      0,
+      0,
+      0,
+      0
+    ).getTime();
+    const endMs = new Date(
+      currentMonth.getFullYear(),
+      currentMonth.getMonth() + 1,
+      0,
+      23,
+      59,
+      59,
+      999
+    ).getTime();
+
+    const [dates, monthTasks] = await Promise.all([
+      invoke<string[]>("get_diary_month_dates", { yearMonth }),
+      invoke<TaskDto[]>("get_tasks_in_range", { startMs, endMs }),
+    ]);
     setMonthEntryDates(new Set(dates));
+    const taskDays = new Set<string>();
+    for (const tk of monthTasks) {
+      if (tk.due_date) taskDays.add(toIsoDate(new Date(tk.due_date)));
+    }
+    setMonthTaskDates(taskDays);
   };
 
   const loadSelectedDay = async () => {
@@ -40,6 +75,7 @@ export default function DiaryView() {
     });
     setContent(entry?.content ?? "");
     setMood(entry?.mood ?? null);
+    setDirty(false);
 
     const startMs = new Date(
       selectedDate.getFullYear(),
@@ -64,22 +100,53 @@ export default function DiaryView() {
   };
 
   useEffect(() => {
-    loadMonthDates();
+    loadMonthIndicators();
   }, [yearMonth]);
 
   useEffect(() => {
     loadSelectedDay();
   }, [selectedIso]);
 
-  const handleSave = async () => {
+  const persistEntry = async (iso: string, text: string, m: string | null) => {
     await invoke("upsert_diary_entry", {
-      dateIso: selectedIso,
-      content,
-      mood,
+      dateIso: iso,
+      content: text,
+      mood: m,
     });
+    setDirty(false);
     setSavedBanner(true);
-    setTimeout(() => setSavedBanner(false), 2000);
-    await loadMonthDates();
+    setTimeout(() => setSavedBanner(false), 1800);
+    await loadMonthIndicators();
+  };
+
+  // Debounced auto-save when user edits
+  useEffect(() => {
+    if (!dirty) return;
+    const timer = setTimeout(() => {
+      persistEntry(selectedIso, content, mood);
+    }, 800);
+    return () => clearTimeout(timer);
+  }, [dirty, content, mood, selectedIso]);
+
+  // Save on unmount if dirty
+  useEffect(() => {
+    return () => {
+      const snap = latestRef.current;
+      if (snap.dirty) {
+        invoke("upsert_diary_entry", {
+          dateIso: snap.iso,
+          content: snap.content,
+          mood: snap.mood,
+        }).catch(() => {});
+      }
+    };
+  }, []);
+
+  const handleSelectDate = async (cell: Date) => {
+    if (dirty) {
+      await persistEntry(selectedIso, content, mood);
+    }
+    setSelectedDate(cell);
   };
 
   const handleToggleTask = async (task: TaskDto) => {
@@ -96,7 +163,7 @@ export default function DiaryView() {
     const month = currentMonth.getMonth();
     const firstDay = new Date(year, month, 1);
     const daysInMonth = new Date(year, month + 1, 0).getDate();
-    const startOffset = (firstDay.getDay() + 6) % 7; // Monday = 0
+    const startOffset = (firstDay.getDay() + 6) % 7;
     const cells: (Date | null)[] = Array(startOffset).fill(null);
     for (let d = 1; d <= daysInMonth; d++) {
       cells.push(new Date(year, month, d));
@@ -105,13 +172,14 @@ export default function DiaryView() {
   }, [currentMonth]);
 
   const todayIso = toIsoDate(new Date());
+  const locale = DATE_LOCALES[lang];
 
   return (
     <div className="space-y-6">
       <div>
-        <h2 className="text-2xl font-bold text-white">Diário</h2>
+        <h2 className="text-2xl font-bold text-white">{t.diary}</h2>
         <p className="text-sm text-slate-400">
-          Notas diárias, estado de espírito e tarefas do dia
+          Notas diárias (gravação automática), estado de espírito e tarefas do dia
         </p>
       </div>
 
@@ -130,7 +198,7 @@ export default function DiaryView() {
               <ChevronLeft className="w-4 h-4" />
             </button>
             <span className="text-sm font-semibold text-white capitalize">
-              {currentMonth.toLocaleDateString("pt-PT", {
+              {currentMonth.toLocaleDateString(locale, {
                 month: "long",
                 year: "numeric",
               })}
@@ -160,11 +228,12 @@ export default function DiaryView() {
               const isSelected = iso === selectedIso;
               const isToday = iso === todayIso;
               const hasEntry = monthEntryDates.has(iso);
+              const hasTask = monthTaskDates.has(iso);
 
               return (
                 <button
                   key={iso}
-                  onClick={() => setSelectedDate(cell)}
+                  onClick={() => handleSelectDate(cell)}
                   className={`relative h-9 rounded-xl text-xs font-medium flex flex-col items-center justify-center transition ${
                     isSelected
                       ? "bg-indigo-600 text-white"
@@ -174,12 +243,23 @@ export default function DiaryView() {
                   }`}
                 >
                   <span>{cell.getDate()}</span>
-                  {hasEntry && (
-                    <span
-                      className={`w-1.5 h-1.5 rounded-full mt-0.5 ${
-                        isSelected ? "bg-white" : "bg-emerald-400"
-                      }`}
-                    />
+                  {(hasEntry || hasTask) && (
+                    <span className="flex items-center gap-0.5 mt-0.5">
+                      {hasEntry && (
+                        <span
+                          className={`w-1.5 h-1.5 rounded-full ${
+                            isSelected ? "bg-white" : "bg-emerald-400"
+                          }`}
+                        />
+                      )}
+                      {hasTask && (
+                        <span
+                          className={`w-1.5 h-1.5 rounded-full ${
+                            isSelected ? "bg-amber-200" : "bg-amber-400"
+                          }`}
+                        />
+                      )}
+                    </span>
                   )}
                 </button>
               );
@@ -193,7 +273,7 @@ export default function DiaryView() {
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
                 <h3 className="font-semibold text-white capitalize">
-                  {selectedDate.toLocaleDateString("pt-PT", {
+                  {selectedDate.toLocaleDateString(locale, {
                     weekday: "long",
                     day: "2-digit",
                     month: "long",
@@ -206,7 +286,10 @@ export default function DiaryView() {
                 {MOODS.map((m) => (
                   <button
                     key={m}
-                    onClick={() => setMood(mood === m ? null : m)}
+                    onClick={() => {
+                      setMood(mood === m ? null : m);
+                      setDirty(true);
+                    }}
                     className={`w-8 h-8 rounded-lg text-base flex items-center justify-center transition ${
                       mood === m
                         ? "bg-indigo-600/40 border border-indigo-400"
@@ -221,7 +304,10 @@ export default function DiaryView() {
 
             <textarea
               value={content}
-              onChange={(e) => setContent(e.target.value)}
+              onChange={(e) => {
+                setContent(e.target.value);
+                setDirty(true);
+              }}
               rows={9}
               placeholder="Escreve sobre o teu dia..."
               className="w-full rounded-xl bg-slate-950 border border-slate-800 p-4 text-sm text-slate-100 focus:outline-none focus:border-indigo-500"
@@ -232,15 +318,17 @@ export default function DiaryView() {
                 <span className="flex items-center gap-1.5 text-xs text-emerald-400">
                   <CheckCircle2 className="w-4 h-4" /> Guardado na BD encriptada
                 </span>
+              ) : dirty ? (
+                <span className="text-xs text-slate-400">Alterações por gravar...</span>
               ) : (
                 <span />
               )}
               <button
-                onClick={handleSave}
+                onClick={() => persistEntry(selectedIso, content, mood)}
                 className="flex items-center gap-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 px-4 py-2 text-sm font-medium text-white transition"
               >
                 <Save className="w-4 h-4" />
-                Guardar Entrada
+                {t.save}
               </button>
             </div>
           </div>
@@ -251,29 +339,29 @@ export default function DiaryView() {
                 Tarefas deste dia ({dayTasks.length})
               </h4>
               <div className="space-y-2">
-                {dayTasks.map((t) => (
+                {dayTasks.map((tk) => (
                   <div
-                    key={t.sync_id}
+                    key={tk.sync_id}
                     className="flex items-center gap-3 text-sm"
                   >
                     <button
-                      onClick={() => handleToggleTask(t)}
+                      onClick={() => handleToggleTask(tk)}
                       className={`w-5 h-5 rounded-md border flex items-center justify-center ${
-                        t.is_completed
+                        tk.is_completed
                           ? "bg-emerald-600 border-emerald-500 text-white"
                           : "border-slate-600"
                       }`}
                     >
-                      {t.is_completed && <Check className="w-3.5 h-3.5" />}
+                      {tk.is_completed && <Check className="w-3.5 h-3.5" />}
                     </button>
                     <span
                       className={
-                        t.is_completed
+                        tk.is_completed
                           ? "line-through text-slate-500"
                           : "text-slate-200"
                       }
                     >
-                      {t.name}
+                      {tk.name}
                     </span>
                   </div>
                 ))}

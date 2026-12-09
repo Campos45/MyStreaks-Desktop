@@ -14,10 +14,12 @@ export async function initDatabase(): Promise<void> {
       email TEXT UNIQUE NOT NULL,
       next_revision BIGINT NOT NULL DEFAULT 0,
       key_bundle_json TEXT,
+      key_bundle_updated_at BIGINT,
       created_at BIGINT NOT NULL
     );
 
     ALTER TABLE users ADD COLUMN IF NOT EXISTS key_bundle_json TEXT;
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS key_bundle_updated_at BIGINT;
 
     CREATE TABLE IF NOT EXISTS refresh_tokens (
       id TEXT PRIMARY KEY,
@@ -25,8 +27,12 @@ export async function initDatabase(): Promise<void> {
       device_name TEXT NOT NULL,
       token_hash TEXT NOT NULL,
       expires_at BIGINT NOT NULL,
+      revoked_at BIGINT,
       created_at BIGINT NOT NULL
     );
+
+    ALTER TABLE refresh_tokens ADD COLUMN IF NOT EXISTS revoked_at BIGINT;
+    CREATE INDEX IF NOT EXISTS idx_refresh_tokens_hash ON refresh_tokens (token_hash);
 
     CREATE TABLE IF NOT EXISTS encrypted_records (
       user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,

@@ -8,7 +8,10 @@ import {
   Trash2,
   Clock,
   X,
+  Pencil,
+  RotateCcw,
 } from "lucide-react";
+import { DATE_LOCALES, TRANSLATIONS, type LangCode } from "../i18n";
 import type { TaskDto } from "../types";
 
 const DAY_NAMES = ["Seg", "Ter", "Qua", "Qui", "Sex", "Sáb", "Dom"];
@@ -23,7 +26,9 @@ function getMonday(d: Date): Date {
 
 function formatTime(ms: number): string {
   const d = new Date(ms);
-  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  return `${String(d.getHours()).padStart(2, "0")}:${String(
+    d.getMinutes()
+  ).padStart(2, "0")}`;
 }
 
 function isSameDay(a: Date, b: Date): boolean {
@@ -34,10 +39,12 @@ function isSameDay(a: Date, b: Date): boolean {
   );
 }
 
-export default function WeekView() {
+export default function WeekView({ lang }: { lang: LangCode }) {
+  const t = TRANSLATIONS[lang];
   const [weekStart, setWeekStart] = useState<Date>(() => getMonday(new Date()));
   const [activities, setActivities] = useState<TaskDto[]>([]);
   const [showModal, setShowModal] = useState(false);
+  const [editingItem, setEditingItem] = useState<TaskDto | null>(null);
 
   const [selectedDayIdx, setSelectedDayIdx] = useState(0);
   const [name, setName] = useState("");
@@ -46,7 +53,13 @@ export default function WeekView() {
   const [notes, setNotes] = useState("");
   const [reminderMins, setReminderMins] = useState(15);
   const [repeatDays, setRepeatDays] = useState<number[]>([]);
+  const [repeatWeeks, setRepeatWeeks] = useState<number>(1);
   const [error, setError] = useState<string | null>(null);
+
+  const [deleteTarget, setDeleteTarget] = useState<TaskDto | null>(null);
+  const [undoItem, setUndoItem] = useState<{ syncId: string; label: string } | null>(
+    null
+  );
 
   const days = useMemo(() => {
     return Array.from({ length: 7 }, (_, i) => {
@@ -90,8 +103,10 @@ export default function WeekView() {
   }, [weekStart]);
 
   const openAddModal = (dayIdx: number) => {
+    setEditingItem(null);
     setSelectedDayIdx(dayIdx);
     setRepeatDays([dayIdx]);
+    setRepeatWeeks(1);
     setName("");
     setStartTime("09:00");
     setEndTime("10:00");
@@ -101,7 +116,18 @@ export default function WeekView() {
     setShowModal(true);
   };
 
-  const handleCreate = async (e: React.FormEvent) => {
+  const openEditModal = (item: TaskDto) => {
+    setEditingItem(item);
+    setName(item.name);
+    setStartTime(item.due_date ? formatTime(item.due_date) : "09:00");
+    setEndTime(item.end_date ? formatTime(item.end_date) : "10:00");
+    setNotes(item.notes ?? "");
+    setReminderMins(item.reminder_minutes_before ?? 15);
+    setError(null);
+    setShowModal(true);
+  };
+
+  const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!name.trim()) return;
     if (endTime < startTime) {
@@ -111,41 +137,88 @@ export default function WeekView() {
 
     const [sh, sm] = startTime.split(":").map(Number);
     const [eh, em] = endTime.split(":").map(Number);
-    const targetDays = repeatDays.length > 0 ? repeatDays : [selectedDayIdx];
-    const recurrenceId =
-      targetDays.length > 1 ? crypto.randomUUID() : null;
 
-    const items = targetDays.map((idx) => {
-      const day = days[idx];
+    if (editingItem) {
+      const baseDay = editingItem.due_date
+        ? new Date(editingItem.due_date)
+        : new Date();
       const due = new Date(
-        day.getFullYear(),
-        day.getMonth(),
-        day.getDate(),
+        baseDay.getFullYear(),
+        baseDay.getMonth(),
+        baseDay.getDate(),
         sh,
         sm,
         0,
         0
       ).getTime();
       const end = new Date(
-        day.getFullYear(),
-        day.getMonth(),
-        day.getDate(),
+        baseDay.getFullYear(),
+        baseDay.getMonth(),
+        baseDay.getDate(),
         eh,
         em,
         0,
         0
       ).getTime();
-      return {
-        name: name.trim(),
-        due_date: due,
-        end_date: end,
-        notes: notes.trim() || null,
-        reminder_minutes_before: reminderMins,
-        recurrence_id: recurrenceId,
-      };
-    });
+      await invoke("update_task", {
+        input: {
+          sync_id: editingItem.sync_id,
+          name: name.trim(),
+          priority: editingItem.priority || 3,
+          tag: editingItem.tag,
+          notes: notes.trim() || null,
+          due_date: due,
+          end_date: end,
+          reminder_minutes_before: reminderMins,
+          subtasks: editingItem.subtasks.map((s) => ({
+            sync_id: s.sync_id,
+            name: s.name,
+            is_completed: s.is_completed,
+          })),
+        },
+      });
+    } else {
+      const targetDays = repeatDays.length > 0 ? repeatDays : [selectedDayIdx];
+      const totalOccurrences = targetDays.length * repeatWeeks;
+      const recurrenceId = totalOccurrences > 1 ? crypto.randomUUID() : null;
 
-    await invoke("create_week_activities", { items });
+      const items = [];
+      for (let w = 0; w < repeatWeeks; w++) {
+        for (const idx of targetDays) {
+          const day = new Date(days[idx]);
+          day.setDate(day.getDate() + w * 7);
+          const due = new Date(
+            day.getFullYear(),
+            day.getMonth(),
+            day.getDate(),
+            sh,
+            sm,
+            0,
+            0
+          ).getTime();
+          const end = new Date(
+            day.getFullYear(),
+            day.getMonth(),
+            day.getDate(),
+            eh,
+            em,
+            0,
+            0
+          ).getTime();
+          items.push({
+            name: name.trim(),
+            due_date: due,
+            end_date: end,
+            notes: notes.trim() || null,
+            reminder_minutes_before: reminderMins,
+            recurrence_id: recurrenceId,
+          });
+        }
+      }
+
+      await invoke("create_week_activities", { items });
+    }
+
     setShowModal(false);
     await loadActivities();
   };
@@ -159,16 +232,46 @@ export default function WeekView() {
     await loadActivities();
   };
 
-  const handleDelete = async (task: TaskDto) => {
+  const handleDeleteRequest = async (task: TaskDto) => {
+    if (task.recurrence_id) {
+      setDeleteTarget(task);
+      return;
+    }
+    await deleteSingle(task);
+  };
+
+  const deleteSingle = async (task: TaskDto) => {
     await invoke("delete_task", { syncId: task.sync_id });
+    setDeleteTarget(null);
+    setUndoItem({ syncId: task.sync_id, label: task.name });
+    setTimeout(() => {
+      setUndoItem((cur) => (cur?.syncId === task.sync_id ? null : cur));
+    }, 6000);
+    await loadActivities();
+  };
+
+  const deleteSeries = async (recurrenceId: string) => {
+    await invoke("delete_week_series", { recurrenceId });
+    setDeleteTarget(null);
+    await loadActivities();
+  };
+
+  const handleUndoDelete = async () => {
+    if (!undoItem) return;
+    await invoke("restore_deleted", {
+      entityType: "task",
+      syncId: undoItem.syncId,
+    });
+    setUndoItem(null);
     await loadActivities();
   };
 
   const today = new Date();
-  const weekLabel = `${days[0].toLocaleDateString("pt-PT", {
+  const locale = DATE_LOCALES[lang];
+  const weekLabel = `${days[0].toLocaleDateString(locale, {
     day: "2-digit",
     month: "short",
-  })} – ${days[6].toLocaleDateString("pt-PT", {
+  })} – ${days[6].toLocaleDateString(locale, {
     day: "2-digit",
     month: "short",
     year: "numeric",
@@ -178,7 +281,7 @@ export default function WeekView() {
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h2 className="text-2xl font-bold text-white">Semana</h2>
+          <h2 className="text-2xl font-bold text-white">{t.week}</h2>
           <p className="text-sm text-slate-400">{weekLabel}</p>
         </div>
 
@@ -285,7 +388,15 @@ export default function WeekView() {
                           <Check className="w-3.5 h-3.5" />
                         </button>
                         <button
-                          onClick={() => handleDelete(item)}
+                          onClick={() => openEditModal(item)}
+                          title={t.edit}
+                          className="p-0.5 rounded text-slate-400 hover:text-white"
+                        >
+                          <Pencil className="w-3 h-3" />
+                        </button>
+                        <button
+                          onClick={() => handleDeleteRequest(item)}
+                          title={t.delete}
                           className="p-0.5 rounded text-slate-400 hover:text-red-400"
                         >
                           <Trash2 className="w-3.5 h-3.5" />
@@ -314,15 +425,63 @@ export default function WeekView() {
         })}
       </div>
 
+      {undoItem && (
+        <div className="fixed bottom-6 right-6 z-40 flex items-center gap-3 rounded-xl border border-slate-700 bg-slate-900 px-4 py-3 text-xs text-white shadow-xl">
+          <span>
+            "{undoItem.label}" — {t.deletedNotice}
+          </span>
+          <button
+            onClick={handleUndoDelete}
+            className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 px-2.5 py-1 font-medium text-white"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            {t.undo}
+          </button>
+        </div>
+      )}
+
+      {deleteTarget && (
+        <div className="fixed inset-0 bg-black/75 flex items-center justify-center p-4 z-50">
+          <div className="max-w-sm w-full rounded-2xl border border-slate-800 bg-slate-900 p-5 space-y-4">
+            <h3 className="text-base font-semibold text-white">
+              Eliminar atividade recorrente
+            </h3>
+            <p className="text-xs text-slate-400">
+              "{deleteTarget.name}" faz parte de uma série semanal. Pretendes apagar apenas este dia ou toda a série?
+            </p>
+            <div className="flex flex-col gap-2">
+              <button
+                onClick={() => deleteSingle(deleteTarget)}
+                className="w-full py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-medium text-white"
+              >
+                Apagar só este dia
+              </button>
+              <button
+                onClick={() => deleteSeries(deleteTarget.recurrence_id!)}
+                className="w-full py-2 rounded-xl bg-red-600 hover:bg-red-500 text-xs font-medium text-white"
+              >
+                Apagar toda a série
+              </button>
+              <button
+                onClick={() => setDeleteTarget(null)}
+                className="w-full py-2 rounded-xl text-xs text-slate-400 hover:text-white"
+              >
+                {t.cancel}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {showModal && (
         <div className="fixed inset-0 bg-black/70 flex items-center justify-center p-4 z-50">
           <form
-            onSubmit={handleCreate}
+            onSubmit={handleSave}
             className="max-w-md w-full rounded-2xl border border-slate-800 bg-slate-900 p-6 space-y-4"
           >
             <div className="flex items-center justify-between">
               <h3 className="text-lg font-semibold text-white">
-                Nova Atividade Semanal
+                {editingItem ? "Editar Atividade" : "Nova Atividade Semanal"}
               </h3>
               <button
                 type="button"
@@ -385,36 +544,55 @@ export default function WeekView() {
               </div>
             </div>
 
-            <div>
-              <label className="block text-xs text-slate-300 mb-1.5">
-                Dias da semana
-              </label>
-              <div className="flex flex-wrap gap-1.5">
-                {DAY_NAMES.map((label, idx) => {
-                  const active = repeatDays.includes(idx);
-                  return (
-                    <button
-                      type="button"
-                      key={idx}
-                      onClick={() =>
-                        setRepeatDays((prev) =>
-                          prev.includes(idx)
-                            ? prev.filter((d) => d !== idx)
-                            : [...prev, idx]
-                        )
-                      }
-                      className={`px-2.5 py-1 rounded-lg text-xs font-medium transition ${
-                        active
-                          ? "bg-indigo-600 text-white"
-                          : "bg-slate-950 border border-slate-800 text-slate-400"
-                      }`}
-                    >
-                      {label}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
+            {!editingItem && (
+              <>
+                <div>
+                  <label className="block text-xs text-slate-300 mb-1.5">
+                    Dias da semana
+                  </label>
+                  <div className="flex flex-wrap gap-1.5">
+                    {DAY_NAMES.map((label, idx) => {
+                      const active = repeatDays.includes(idx);
+                      return (
+                        <button
+                          type="button"
+                          key={idx}
+                          onClick={() =>
+                            setRepeatDays((prev) =>
+                              prev.includes(idx)
+                                ? prev.filter((d) => d !== idx)
+                                : [...prev, idx]
+                            )
+                          }
+                          className={`px-2.5 py-1 rounded-lg text-xs font-medium transition ${
+                            active
+                              ? "bg-indigo-600 text-white"
+                              : "bg-slate-950 border border-slate-800 text-slate-400"
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs text-slate-300 mb-1">
+                    Repetir por
+                  </label>
+                  <select
+                    value={repeatWeeks}
+                    onChange={(e) => setRepeatWeeks(Number(e.target.value))}
+                    className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-xs text-white"
+                  >
+                    <option value={1}>Apenas esta semana (1x)</option>
+                    <option value={4}>4 semanas (1 mês)</option>
+                    <option value={12}>12 semanas (3 meses)</option>
+                  </select>
+                </div>
+              </>
+            )}
 
             <div>
               <label className="block text-xs text-slate-300 mb-1">Notas</label>
@@ -432,13 +610,13 @@ export default function WeekView() {
                 onClick={() => setShowModal(false)}
                 className="px-4 py-2 rounded-xl text-sm text-slate-400 hover:text-white"
               >
-                Cancelar
+                {t.cancel}
               </button>
               <button
                 type="submit"
                 className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-sm font-medium text-white"
               >
-                Guardar
+                {t.save}
               </button>
             </div>
           </form>

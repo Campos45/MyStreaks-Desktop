@@ -268,6 +268,25 @@ pub fn clear_dek_from_keyring() {
     }
 }
 
+pub fn set_auto_unlock_enabled(
+    config_path: &Path,
+    dek: Option<&[u8; 32]>,
+    enabled: bool,
+) -> Result<bool, String> {
+    let mut cfg = read_vault_config(config_path)?;
+    cfg.auto_unlock_enabled = enabled;
+    let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
+    fs::write(config_path, json).map_err(|e| format!("Failed to update vault config: {e}"))?;
+    if enabled {
+        if let Some(d) = dek {
+            let _ = save_dek_to_keyring(d);
+        }
+    } else {
+        clear_dek_from_keyring();
+    }
+    Ok(enabled)
+}
+
 pub fn encrypt_e2ee_payload(dek: &[u8; 32], plaintext: &str) -> Result<String, String> {
     let cipher = Aes256Gcm::new_from_slice(dek).map_err(|e| format!("Cipher init error: {e}"))?;
     let nonce_bytes = random_bytes::<NONCE_LEN>();

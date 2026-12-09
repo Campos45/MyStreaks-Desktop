@@ -1,66 +1,122 @@
 import { useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { AlertTriangle, X, Check } from "lucide-react";
+import { AlertTriangle, X, GitMerge } from "lucide-react";
+import { TRANSLATIONS, type LangCode } from "../i18n";
 import type { SyncConflictDto } from "../types";
+
+type ResolutionMode = "remote" | "local" | "merge";
+
+function parseEntityObj(raw: string | null, isRemote: boolean): Record<string, unknown> | null {
+  if (!raw) return null;
+  try {
+    const obj = JSON.parse(raw);
+    if (isRemote && obj && typeof obj === "object" && "entity" in obj) {
+      return obj.entity as Record<string, unknown>;
+    }
+    return obj as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
+function summarizeFields(entityType: string, obj: Record<string, unknown> | null): string[] {
+  if (!obj) return ["—"];
+  const lines: string[] = [];
+  if (entityType === "streak") {
+    if (obj.name) lines.push(`Nome: ${String(obj.name)}`);
+    if (obj.type) lines.push(`Tipo: ${String(obj.type)}`);
+    if (typeof obj.completed_dates_json === "string") {
+      try {
+        const arr = JSON.parse(obj.completed_dates_json);
+        lines.push(`Conclusões: ${Array.isArray(arr) ? arr.length : 0} dias`);
+      } catch {
+        lines.push("Conclusões: 0 dias");
+      }
+    }
+    if (obj.tag) lines.push(`Tag: ${String(obj.tag)}`);
+    if (obj.is_archived) lines.push("Arquivada: Sim");
+  } else if (entityType === "task") {
+    if (obj.name) lines.push(`Nome: ${String(obj.name)}`);
+    lines.push(`Concluída: ${obj.is_completed ? "Sim" : "Não"}`);
+    if (obj.priority !== undefined) lines.push(`Prioridade: ${String(obj.priority)}/5`);
+    if (Array.isArray(obj.subtasks)) lines.push(`Subtarefas: ${obj.subtasks.length}`);
+    if (obj.due_date) lines.push(`Prazo: ${new Date(Number(obj.due_date)).toLocaleDateString()}`);
+    if (obj.notes) lines.push(`Notas: ${String(obj.notes).slice(0, 60)}`);
+  } else if (entityType === "list") {
+    if (obj.name) lines.push(`Título: ${String(obj.name)}`);
+    if (typeof obj.content === "string") {
+      const text = obj.content.replace(/<[^>]+>/g, " ").trim();
+      lines.push(`Conteúdo: ${text.slice(0, 80) || "(vazio)"}`);
+    }
+    if (obj.is_pinned) lines.push("Fixada: Sim");
+  } else if (entityType === "diary") {
+    if (obj.date_iso) lines.push(`Data: ${String(obj.date_iso)}`);
+    if (obj.mood) lines.push(`Humor: ${String(obj.mood)}`);
+    if (obj.content) lines.push(`Texto: ${String(obj.content).slice(0, 80)}`);
+  } else if (entityType === "tag") {
+    if (obj.name) lines.push(`Tag: ${String(obj.name)}`);
+    if (obj.color) lines.push(`Cor: ${String(obj.color)}`);
+    if (obj.type) lines.push(`Área: ${String(obj.type)}`);
+  }
+  return lines.length > 0 ? lines : [JSON.stringify(obj)];
+}
 
 export default function ConflictsModal({
   conflicts,
+  lang,
   onClose,
   onResolved,
 }: {
   conflicts: SyncConflictDto[];
+  lang: LangCode;
   onClose: () => void;
   onResolved: () => Promise<void>;
 }) {
-  const [selected, setSelected] = useState<Set<number>>(
-    () => new Set(conflicts.map((c) => c.id))
-  );
+  const t = TRANSLATIONS[lang];
+  const [modes, setModes] = useState<Record<number, ResolutionMode>>(() => {
+    const initial: Record<number, ResolutionMode> = {};
+    for (const c of conflicts) {
+      initial[c.id] = c.entity_type === "streak" ? "merge" : "remote";
+    }
+    return initial;
+  });
   const [saving, setSaving] = useState(false);
 
-  const allSelected = conflicts.length > 0 && selected.size === conflicts.length;
-
-  const toggleAll = () => {
-    if (allSelected) {
-      setSelected(new Set());
-    } else {
-      setSelected(new Set(conflicts.map((c) => c.id)));
+  const setAllMode = (mode: "remote" | "local") => {
+    const next: Record<number, ResolutionMode> = {};
+    for (const c of conflicts) {
+      next[c.id] = mode;
     }
-  };
-
-  const toggleOne = (id: number) => {
-    setSelected((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
+    setModes(next);
   };
 
   const handleApply = async () => {
     setSaving(true);
     try {
-      const acceptedIds = conflicts
-        .filter((c) => selected.has(c.id))
-        .map((c) => c.id);
-      const rejectedIds = conflicts
-        .filter((c) => !selected.has(c.id))
-        .map((c) => c.id);
-      await invoke("resolve_sync_conflicts", { acceptedIds, rejectedIds });
+      const acceptedIds: number[] = [];
+      const rejectedIds: number[] = [];
+      const mergedStreakIds: number[] = [];
+
+      for (const c of conflicts) {
+        const m = modes[c.id] ?? "remote";
+        if (m === "merge" && c.entity_type === "streak") {
+          mergedStreakIds.push(c.id);
+        } else if (m === "remote") {
+          acceptedIds.push(c.id);
+        } else {
+          rejectedIds.push(c.id);
+        }
+      }
+
+      await invoke("resolve_sync_conflicts", {
+        acceptedIds,
+        rejectedIds,
+        mergedStreakIds,
+      });
       await onResolved();
       onClose();
     } finally {
       setSaving(false);
-    }
-  };
-
-  const parsePreview = (raw: string | null, isRemote: boolean) => {
-    if (!raw) return "—";
-    try {
-      const obj = JSON.parse(raw);
-      const entity = isRemote ? obj.entity : obj;
-      return JSON.stringify(entity, null, 2);
-    } catch {
-      return raw;
     }
   };
 
@@ -72,10 +128,10 @@ export default function ConflictsModal({
             <AlertTriangle className="w-5 h-5 text-amber-400" />
             <div>
               <h3 className="text-lg font-semibold text-white">
-                Conflitos de Sincronização ({conflicts.length})
+                {t.conflicts} ({conflicts.length})
               </h3>
               <p className="text-xs text-slate-400">
-                Marca as alterações remotas que queres aceitar. As desmarcadas mantêm a versão local deste PC.
+                Escolhe manter a versão local, aplicar a remota ou fundir datas nas Streaks.
               </p>
             </div>
           </div>
@@ -84,65 +140,120 @@ export default function ConflictsModal({
           </button>
         </div>
 
-        <div className="px-5 py-3 border-b border-slate-800 bg-slate-950/50">
-          <label className="flex items-center gap-2.5 text-sm font-medium text-white cursor-pointer">
-            <input
-              type="checkbox"
-              checked={allSelected}
-              onChange={toggleAll}
-              className="w-4 h-4 rounded border-slate-600 bg-slate-900"
-            />
-            Selecionar todas as alterações ({selected.size}/{conflicts.length})
-          </label>
+        <div className="px-5 py-3 border-b border-slate-800 bg-slate-950/50 flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setAllMode("remote")}
+            className="px-3 py-1 rounded-lg text-xs font-medium bg-indigo-600/20 text-indigo-300 border border-indigo-500/30 hover:bg-indigo-600/30"
+          >
+            Todos: {t.keepRemote}
+          </button>
+          <button
+            type="button"
+            onClick={() => setAllMode("local")}
+            className="px-3 py-1 rounded-lg text-xs font-medium bg-slate-800 text-slate-300 hover:bg-slate-700"
+          >
+            Todos: {t.keepLocal}
+          </button>
         </div>
 
         <div className="p-5 overflow-y-auto space-y-3 flex-1">
           {conflicts.map((c) => {
-            const checked = selected.has(c.id);
+            const mode = modes[c.id] ?? "remote";
+            const localLines = summarizeFields(
+              c.entity_type,
+              parseEntityObj(c.local_value, false)
+            );
+            const remoteLines = summarizeFields(
+              c.entity_type,
+              parseEntityObj(c.remote_value, true)
+            );
             return (
               <div
                 key={c.id}
-                className={`rounded-xl border p-4 space-y-3 transition ${
-                  checked
-                    ? "border-indigo-500/50 bg-indigo-950/15"
-                    : "border-slate-800 bg-slate-950/40"
-                }`}
+                className="rounded-xl border border-slate-800 bg-slate-950/40 p-4 space-y-3"
               >
-                <label className="flex items-start gap-3 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={checked}
-                    onChange={() => toggleOne(c.id)}
-                    className="mt-0.5 w-4 h-4 rounded border-slate-600 bg-slate-900"
-                  />
-                  <div className="flex-1">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
                     <div className="text-sm font-semibold text-white">
                       {c.description}
                     </div>
                     <div className="text-[11px] text-slate-400">
-                      {checked
-                        ? "Ação: Aceitar alteração remota"
-                        : "Ação: Manter versão local"}
+                      {c.entity_type.toUpperCase()}
                     </div>
                   </div>
-                </label>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setModes((p) => ({ ...p, [c.id]: "local" }))}
+                      className={`px-2.5 py-1 rounded-lg text-xs font-medium transition ${
+                        mode === "local"
+                          ? "bg-slate-700 text-white"
+                          : "bg-slate-900 text-slate-400 hover:text-white"
+                      }`}
+                    >
+                      {t.keepLocal}
+                    </button>
+                    {c.entity_type === "streak" && (
+                      <button
+                        type="button"
+                        onClick={() => setModes((p) => ({ ...p, [c.id]: "merge" }))}
+                        className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium transition ${
+                          mode === "merge"
+                            ? "bg-emerald-600 text-white"
+                            : "bg-slate-900 text-slate-400 hover:text-white"
+                        }`}
+                      >
+                        <GitMerge className="w-3.5 h-3.5" />
+                        {t.mergeDates}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setModes((p) => ({ ...p, [c.id]: "remote" }))}
+                      className={`px-2.5 py-1 rounded-lg text-xs font-medium transition ${
+                        mode === "remote"
+                          ? "bg-indigo-600 text-white"
+                          : "bg-slate-900 text-slate-400 hover:text-white"
+                      }`}
+                    >
+                      {t.keepRemote}
+                    </button>
+                  </div>
+                </div>
 
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-[11px]">
-                  <div className="rounded-lg bg-slate-950 border border-slate-800 p-2.5">
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+                  <div
+                    className={`rounded-lg border p-3 space-y-1 ${
+                      mode === "local"
+                        ? "border-slate-500 bg-slate-900/70"
+                        : "border-slate-800 bg-slate-950"
+                    }`}
+                  >
                     <div className="font-semibold text-slate-400 mb-1">
                       Versão Local (PC)
                     </div>
-                    <pre className="text-slate-300 overflow-x-auto max-h-28">
-                      {parsePreview(c.local_value, false)}
-                    </pre>
+                    {localLines.map((ln, idx) => (
+                      <div key={idx} className="text-slate-200 truncate">
+                        {ln}
+                      </div>
+                    ))}
                   </div>
-                  <div className="rounded-lg bg-slate-950 border border-slate-800 p-2.5">
+                  <div
+                    className={`rounded-lg border p-3 space-y-1 ${
+                      mode === "remote"
+                        ? "border-indigo-500/60 bg-indigo-950/20"
+                        : "border-slate-800 bg-slate-950"
+                    }`}
+                  >
                     <div className="font-semibold text-indigo-400 mb-1">
                       Versão Remota (Servidor)
                     </div>
-                    <pre className="text-slate-300 overflow-x-auto max-h-28">
-                      {parsePreview(c.remote_value, true)}
-                    </pre>
+                    {remoteLines.map((ln, idx) => (
+                      <div key={idx} className="text-slate-200 truncate">
+                        {ln}
+                      </div>
+                    ))}
                   </div>
                 </div>
               </div>
@@ -153,17 +264,16 @@ export default function ConflictsModal({
         <div className="p-4 border-t border-slate-800 flex justify-end gap-2">
           <button
             onClick={onClose}
-            className="px-4 py-2 rounded-xl text-sm text-slate-400 hover:text-white"
+            className="px-4 py-2 rounded-xl text-sm text-slate-300 hover:bg-slate-800"
           >
-            Decidir depois
+            {t.cancel}
           </button>
           <button
             onClick={handleApply}
             disabled={saving}
-            className="flex items-center gap-2 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-sm font-medium text-white"
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-sm font-medium text-white"
           >
-            <Check className="w-4 h-4" />
-            {saving ? "A aplicar..." : "Aplicar Escolhas"}
+            {saving ? "..." : t.applyResolution}
           </button>
         </div>
       </div>

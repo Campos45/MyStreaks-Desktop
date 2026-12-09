@@ -8,26 +8,64 @@ import {
   ChevronDown,
   ChevronRight,
   X,
+  Pencil,
+  Search,
+  RotateCcw,
 } from "lucide-react";
+import { DATE_LOCALES, TRANSLATIONS, type LangCode } from "../i18n";
 import type { TagDto, TaskDto } from "../types";
 
 const PRIORITY_BADGE: Record<number, { label: string; cls: string }> = {
-  1: { label: "Alta", cls: "bg-red-500/20 text-red-300 border-red-500/30" },
-  2: { label: "Média", cls: "bg-amber-500/20 text-amber-300 border-amber-500/30" },
-  3: { label: "Normal", cls: "bg-slate-800 text-slate-300 border-slate-700" },
+  5: { label: "★★★★★ Urgente", cls: "bg-red-500/20 text-red-300 border-red-500/30" },
+  4: { label: "★★★★ Alta", cls: "bg-orange-500/20 text-orange-300 border-orange-500/30" },
+  3: { label: "★★★ Normal", cls: "bg-amber-500/20 text-amber-300 border-amber-500/30" },
+  2: { label: "★★ Baixa", cls: "bg-indigo-500/20 text-indigo-300 border-indigo-500/30" },
+  1: { label: "★ Mínima", cls: "bg-slate-800 text-slate-300 border-slate-700" },
 };
 
-export default function TasksView({ tags }: { tags: TagDto[] }) {
+function toDateTimeLocal(ms: number | null): string {
+  if (!ms) return "";
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(
+    d.getHours()
+  )}:${pad(d.getMinutes())}`;
+}
+
+export default function TasksView({
+  tags,
+  lang,
+}: {
+  tags: TagDto[];
+  lang: LangCode;
+}) {
+  const t = TRANSLATIONS[lang];
   const [tasks, setTasks] = useState<TaskDto[]>([]);
   const [showArchived, setShowArchived] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [filterTag, setFilterTag] = useState("");
+  const [filterPriority, setFilterPriority] = useState<number>(0);
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
-  const [showModal, setShowModal] = useState(false);
 
+  const [showModal, setShowModal] = useState(false);
+  const [editingTask, setEditingTask] = useState<TaskDto | null>(null);
   const [name, setName] = useState("");
   const [priority, setPriority] = useState(3);
   const [tag, setTag] = useState("");
   const [notes, setNotes] = useState("");
+  const [dueDateStr, setDueDateStr] = useState("");
   const [subtasksText, setSubtasksText] = useState("");
+  const [editSubtasks, setEditSubtasks] = useState<
+    { sync_id: string | null; name: string; is_completed: boolean }[]
+  >([]);
+  const [newSubtaskName, setNewSubtaskName] = useState("");
+
+  const [completingTask, setCompletingTask] = useState<TaskDto | null>(null);
+  const [completionNoteInput, setCompletionNoteInput] = useState("");
+
+  const [undoItem, setUndoItem] = useState<{ syncId: string; label: string } | null>(
+    null
+  );
 
   const loadTasks = async () => {
     const data = await invoke<TaskDto[]>("get_tasks", {
@@ -40,39 +78,99 @@ export default function TasksView({ tags }: { tags: TagDto[] }) {
     loadTasks();
   }, [showArchived]);
 
-  const handleCreate = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!name.trim()) return;
-    const subtasks = subtasksText
-      .split("\n")
-      .map((s) => s.trim())
-      .filter(Boolean);
-
-    await invoke("create_task", {
-      input: {
-        name: name.trim(),
-        priority,
-        tag: tag.trim() || null,
-        notes: notes.trim() || null,
-        due_date: null,
-        subtasks,
-      },
-    });
+  const openCreateModal = () => {
+    setEditingTask(null);
     setName("");
     setPriority(3);
     setTag("");
     setNotes("");
+    setDueDateStr("");
     setSubtasksText("");
+    setEditSubtasks([]);
+    setShowModal(true);
+  };
+
+  const openEditModal = (task: TaskDto) => {
+    setEditingTask(task);
+    setName(task.name);
+    setPriority(Math.min(5, Math.max(1, task.priority || 3)));
+    setTag(task.tag ?? "");
+    setNotes(task.notes ?? "");
+    setDueDateStr(toDateTimeLocal(task.due_date));
+    setEditSubtasks(
+      task.subtasks.map((s) => ({
+        sync_id: s.sync_id,
+        name: s.name,
+        is_completed: s.is_completed,
+      }))
+    );
+    setNewSubtaskName("");
+    setShowModal(true);
+  };
+
+  const handleSave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!name.trim()) return;
+    const dueMs = dueDateStr ? new Date(dueDateStr).getTime() : null;
+
+    if (editingTask) {
+      await invoke("update_task", {
+        input: {
+          sync_id: editingTask.sync_id,
+          name: name.trim(),
+          priority,
+          tag: tag.trim() || null,
+          notes: notes.trim() || null,
+          due_date: dueMs,
+          end_date: editingTask.end_date,
+          reminder_minutes_before: editingTask.reminder_minutes_before,
+          subtasks: editSubtasks.filter((s) => s.name.trim().length > 0),
+        },
+      });
+    } else {
+      const subtasks = subtasksText
+        .split("\n")
+        .map((s) => s.trim())
+        .filter(Boolean);
+
+      await invoke("create_task", {
+        input: {
+          name: name.trim(),
+          priority,
+          tag: tag.trim() || null,
+          notes: notes.trim() || null,
+          due_date: dueMs,
+          subtasks,
+        },
+      });
+    }
+
     setShowModal(false);
     await loadTasks();
   };
 
   const handleToggleTask = async (task: TaskDto) => {
+    if (!task.is_completed) {
+      setCompletionNoteInput("");
+      setCompletingTask(task);
+      return;
+    }
     await invoke("toggle_task", {
       syncId: task.sync_id,
-      isCompleted: !task.is_completed,
+      isCompleted: false,
       completionNote: null,
     });
+    await loadTasks();
+  };
+
+  const confirmCompleteTask = async (withNote: boolean) => {
+    if (!completingTask) return;
+    await invoke("toggle_task", {
+      syncId: completingTask.sync_id,
+      isCompleted: true,
+      completionNote: withNote && completionNoteInput.trim() ? completionNoteInput.trim() : null,
+    });
+    setCompletingTask(null);
     await loadTasks();
   };
 
@@ -92,26 +190,60 @@ export default function TasksView({ tags }: { tags: TagDto[] }) {
     await loadTasks();
   };
 
-  const handleDelete = async (syncId: string) => {
-    await invoke("delete_task", { syncId });
+  const handleDelete = async (task: TaskDto) => {
+    await invoke("delete_task", { syncId: task.sync_id });
+    setUndoItem({ syncId: task.sync_id, label: task.name });
+    setTimeout(() => {
+      setUndoItem((cur) => (cur?.syncId === task.sync_id ? null : cur));
+    }, 6000);
+    await loadTasks();
+  };
+
+  const handleUndoDelete = async () => {
+    if (!undoItem) return;
+    await invoke("restore_deleted", {
+      entityType: "task",
+      syncId: undoItem.syncId,
+    });
+    setUndoItem(null);
     await loadTasks();
   };
 
   const getTagColor = (tagName: string | null) => {
     if (!tagName) return "#64748b";
     const found = tags.find(
-      (t) => t.name.toLowerCase() === tagName.toLowerCase() && t.type === "T"
+      (tg) => tg.name.toLowerCase() === tagName.toLowerCase() && tg.type === "T"
     );
     return found?.color || "#6366f1";
   };
 
-  const pending = tasks.filter((t) => !t.is_completed);
-  const completed = tasks.filter((t) => t.is_completed);
+  const taskTags = tags.filter((tg) => tg.type === "T");
+
+  const filteredTasks = tasks.filter((task) => {
+    if (searchQuery.trim()) {
+      const q = searchQuery.toLowerCase();
+      const matchName = task.name.toLowerCase().includes(q);
+      const matchNotes = (task.notes || "").toLowerCase().includes(q);
+      if (!matchName && !matchNotes) return false;
+    }
+    if (filterTag && (task.tag || "").toLowerCase() !== filterTag.toLowerCase()) {
+      return false;
+    }
+    if (filterPriority > 0 && task.priority !== filterPriority) {
+      return false;
+    }
+    return true;
+  });
+
+  const pending = filteredTasks.filter((tk) => !tk.is_completed);
+  const completed = filteredTasks.filter((tk) => tk.is_completed);
 
   const renderTask = (task: TaskDto) => {
     const isExpanded = !!expanded[task.sync_id];
     const badge = PRIORITY_BADGE[task.priority] || PRIORITY_BADGE[3];
-    const hasDetails = Boolean(task.notes || task.subtasks.length > 0 || task.completion_note);
+    const hasDetails = Boolean(
+      task.notes || task.subtasks.length > 0 || task.completion_note
+    );
 
     return (
       <div
@@ -155,11 +287,23 @@ export default function TasksView({ tags }: { tags: TagDto[] }) {
                     {task.tag}
                   </span>
                 )}
+                {task.due_date && (
+                  <span className="text-[11px] text-slate-400">
+                    📅{" "}
+                    {new Date(task.due_date).toLocaleString(DATE_LOCALES[lang], {
+                      day: "2-digit",
+                      month: "short",
+                      hour: "2-digit",
+                      minute: "2-digit",
+                    })}
+                  </span>
+                )}
               </div>
 
               {task.subtasks.length > 0 && (
                 <p className="text-xs text-slate-400">
-                  {task.subtasks.filter((s) => s.is_completed).length}/{task.subtasks.length} subtarefas
+                  {task.subtasks.filter((s) => s.is_completed).length}/
+                  {task.subtasks.length} subtarefas
                 </p>
               )}
             </div>
@@ -169,7 +313,10 @@ export default function TasksView({ tags }: { tags: TagDto[] }) {
             {hasDetails && (
               <button
                 onClick={() =>
-                  setExpanded((prev) => ({ ...prev, [task.sync_id]: !prev[task.sync_id] }))
+                  setExpanded((prev) => ({
+                    ...prev,
+                    [task.sync_id]: !prev[task.sync_id],
+                  }))
                 }
                 className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800"
               >
@@ -181,6 +328,13 @@ export default function TasksView({ tags }: { tags: TagDto[] }) {
               </button>
             )}
             <button
+              onClick={() => openEditModal(task)}
+              title={t.edit}
+              className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800"
+            >
+              <Pencil className="w-4 h-4" />
+            </button>
+            <button
               onClick={() => handleArchive(task)}
               title={task.is_archived ? "Desarquivar" : "Arquivar"}
               className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800"
@@ -188,8 +342,8 @@ export default function TasksView({ tags }: { tags: TagDto[] }) {
               <Archive className="w-4 h-4" />
             </button>
             <button
-              onClick={() => handleDelete(task.sync_id)}
-              title="Eliminar"
+              onClick={() => handleDelete(task)}
+              title={t.delete}
               className="p-1.5 rounded-lg text-slate-400 hover:text-red-400 hover:bg-slate-800"
             >
               <Trash2 className="w-4 h-4" />
@@ -199,9 +353,13 @@ export default function TasksView({ tags }: { tags: TagDto[] }) {
 
         {isExpanded && hasDetails && (
           <div className="mt-3 pt-3 border-t border-slate-800/80 pl-8 space-y-2">
-            {task.notes && <p className="text-xs text-slate-300 whitespace-pre-wrap">{task.notes}</p>}
+            {task.notes && (
+              <p className="text-xs text-slate-300 whitespace-pre-wrap">{task.notes}</p>
+            )}
             {task.completion_note && (
-              <p className="text-xs text-emerald-400">Nota de conclusão: {task.completion_note}</p>
+              <p className="text-xs text-emerald-400">
+                Nota de conclusão: {task.completion_note}
+              </p>
             )}
             {task.subtasks.map((sub) => (
               <label
@@ -229,7 +387,7 @@ export default function TasksView({ tags }: { tags: TagDto[] }) {
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h2 className="text-2xl font-bold text-white">Tarefas</h2>
+          <h2 className="text-2xl font-bold text-white">{t.tasks}</h2>
           <p className="text-sm text-slate-400">
             {pending.length} pendentes • {completed.length} concluídas
           </p>
@@ -245,7 +403,7 @@ export default function TasksView({ tags }: { tags: TagDto[] }) {
             Mostrar arquivadas
           </label>
           <button
-            onClick={() => setShowModal(true)}
+            onClick={openCreateModal}
             className="flex items-center gap-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 px-4 py-2 text-sm font-medium text-white transition"
           >
             <Plus className="w-4 h-4" />
@@ -254,7 +412,44 @@ export default function TasksView({ tags }: { tags: TagDto[] }) {
         </div>
       </div>
 
-      {tasks.length === 0 ? (
+      {/* Search & Filters */}
+      <div className="flex flex-wrap items-center gap-3">
+        <div className="relative flex-1 min-w-[200px]">
+          <Search className="w-4 h-4 text-slate-500 absolute left-3 top-2.5" />
+          <input
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder={t.search}
+            className="w-full rounded-xl bg-slate-900 border border-slate-800 pl-9 pr-3 py-2 text-xs text-white"
+          />
+        </div>
+        <select
+          value={filterTag}
+          onChange={(e) => setFilterTag(e.target.value)}
+          className="rounded-xl bg-slate-900 border border-slate-800 px-3 py-2 text-xs text-white"
+        >
+          <option value="">{t.allTags}</option>
+          {taskTags.map((tg) => (
+            <option key={tg.sync_id} value={tg.name}>
+              {tg.name}
+            </option>
+          ))}
+        </select>
+        <select
+          value={filterPriority}
+          onChange={(e) => setFilterPriority(Number(e.target.value))}
+          className="rounded-xl bg-slate-900 border border-slate-800 px-3 py-2 text-xs text-white"
+        >
+          <option value={0}>{t.allPriorities}</option>
+          <option value={5}>★★★★★ Urgente</option>
+          <option value={4}>★★★★ Alta</option>
+          <option value={3}>★★★ Normal</option>
+          <option value={2}>★★ Baixa</option>
+          <option value={1}>★ Mínima</option>
+        </select>
+      </div>
+
+      {filteredTasks.length === 0 ? (
         <div className="rounded-2xl border border-dashed border-slate-800 p-10 text-center text-sm text-slate-500">
           Nenhuma tarefa encontrada.
         </div>
@@ -272,14 +467,63 @@ export default function TasksView({ tags }: { tags: TagDto[] }) {
         </div>
       )}
 
+      {undoItem && (
+        <div className="fixed bottom-6 right-6 z-40 flex items-center gap-3 rounded-xl border border-slate-700 bg-slate-900 px-4 py-3 text-xs text-white shadow-xl">
+          <span>
+            "{undoItem.label}" — {t.deletedNotice}
+          </span>
+          <button
+            onClick={handleUndoDelete}
+            className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 px-2.5 py-1 font-medium text-white"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            {t.undo}
+          </button>
+        </div>
+      )}
+
+      {completingTask && (
+        <div className="fixed inset-0 bg-black/70 flex items-center justify-center p-4 z-50">
+          <div className="max-w-sm w-full rounded-2xl border border-slate-800 bg-slate-900 p-5 space-y-4">
+            <h3 className="text-base font-semibold text-white">
+              Concluir "{completingTask.name}"
+            </h3>
+            <textarea
+              value={completionNoteInput}
+              onChange={(e) => setCompletionNoteInput(e.target.value)}
+              rows={3}
+              placeholder="Nota de conclusão opcional..."
+              className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-xs text-white"
+              autoFocus
+            />
+            <div className="flex justify-end gap-2">
+              <button
+                onClick={() => setCompletingTask(null)}
+                className="px-3 py-2 rounded-xl text-xs text-slate-400 hover:text-white"
+              >
+                {t.cancel}
+              </button>
+              <button
+                onClick={() => confirmCompleteTask(true)}
+                className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-xs font-medium text-white"
+              >
+                Concluir
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {showModal && (
         <div className="fixed inset-0 bg-black/70 flex items-center justify-center p-4 z-50">
           <form
-            onSubmit={handleCreate}
-            className="max-w-md w-full rounded-2xl border border-slate-800 bg-slate-900 p-6 space-y-4"
+            onSubmit={handleSave}
+            className="max-w-md w-full max-h-[90vh] overflow-y-auto rounded-2xl border border-slate-800 bg-slate-900 p-6 space-y-4"
           >
             <div className="flex items-center justify-between">
-              <h3 className="text-lg font-semibold text-white">Nova Tarefa</h3>
+              <h3 className="text-lg font-semibold text-white">
+                {editingTask ? "Editar Tarefa" : "Nova Tarefa"}
+              </h3>
               <button
                 type="button"
                 onClick={() => setShowModal(false)}
@@ -309,20 +553,40 @@ export default function TasksView({ tags }: { tags: TagDto[] }) {
                   onChange={(e) => setPriority(Number(e.target.value))}
                   className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-sm text-white"
                 >
-                  <option value={1}>1 - Alta</option>
-                  <option value={2}>2 - Média</option>
-                  <option value={3}>3 - Normal</option>
+                  <option value={5}>5 - Urgente ★★★★★</option>
+                  <option value={4}>4 - Alta ★★★★</option>
+                  <option value={3}>3 - Normal ★★★</option>
+                  <option value={2}>2 - Baixa ★★</option>
+                  <option value={1}>1 - Mínima ★</option>
                 </select>
               </div>
               <div>
                 <label className="block text-xs text-slate-300 mb-1">Tag (opcional)</label>
                 <input
+                  list="task-tags-list"
                   value={tag}
                   onChange={(e) => setTag(e.target.value)}
                   placeholder="Ex: Trabalho"
                   className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-sm text-white"
                 />
+                <datalist id="task-tags-list">
+                  {taskTags.map((tg) => (
+                    <option key={tg.sync_id} value={tg.name} />
+                  ))}
+                </datalist>
               </div>
+            </div>
+
+            <div>
+              <label className="block text-xs text-slate-300 mb-1">
+                Data & Hora limite (opcional)
+              </label>
+              <input
+                type="datetime-local"
+                value={dueDateStr}
+                onChange={(e) => setDueDateStr(e.target.value)}
+                className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-sm text-white"
+              />
             </div>
 
             <div>
@@ -335,18 +599,82 @@ export default function TasksView({ tags }: { tags: TagDto[] }) {
               />
             </div>
 
-            <div>
-              <label className="block text-xs text-slate-300 mb-1">
-                Subtarefas (1 por linha)
-              </label>
-              <textarea
-                value={subtasksText}
-                onChange={(e) => setSubtasksText(e.target.value)}
-                rows={3}
-                placeholder={"Criar slides\nRever notas"}
-                className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-sm text-white"
-              />
-            </div>
+            {editingTask ? (
+              <div className="space-y-2">
+                <label className="block text-xs text-slate-300">Subtarefas</label>
+                {editSubtasks.map((sub, idx) => (
+                  <div key={idx} className="flex items-center gap-2">
+                    <input
+                      type="checkbox"
+                      checked={sub.is_completed}
+                      onChange={(e) =>
+                        setEditSubtasks((prev) =>
+                          prev.map((x, i) =>
+                            i === idx ? { ...x, is_completed: e.target.checked } : x
+                          )
+                        )
+                      }
+                      className="rounded border-slate-700 bg-slate-950"
+                    />
+                    <input
+                      value={sub.name}
+                      onChange={(e) =>
+                        setEditSubtasks((prev) =>
+                          prev.map((x, i) =>
+                            i === idx ? { ...x, name: e.target.value } : x
+                          )
+                        )
+                      }
+                      className="flex-1 rounded-lg bg-slate-950 border border-slate-800 px-2.5 py-1 text-xs text-white"
+                    />
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setEditSubtasks((prev) => prev.filter((_, i) => i !== idx))
+                      }
+                      className="text-slate-400 hover:text-red-400"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+                ))}
+                <div className="flex gap-2">
+                  <input
+                    value={newSubtaskName}
+                    onChange={(e) => setNewSubtaskName(e.target.value)}
+                    placeholder="Nova subtarefa..."
+                    className="flex-1 rounded-lg bg-slate-950 border border-slate-800 px-2.5 py-1.5 text-xs text-white"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!newSubtaskName.trim()) return;
+                      setEditSubtasks((prev) => [
+                        ...prev,
+                        { sync_id: null, name: newSubtaskName.trim(), is_completed: false },
+                      ]);
+                      setNewSubtaskName("");
+                    }}
+                    className="px-3 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-white"
+                  >
+                    +
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div>
+                <label className="block text-xs text-slate-300 mb-1">
+                  Subtarefas (1 por linha)
+                </label>
+                <textarea
+                  value={subtasksText}
+                  onChange={(e) => setSubtasksText(e.target.value)}
+                  rows={3}
+                  placeholder={"Criar slides\nRever notas"}
+                  className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-sm text-white"
+                />
+              </div>
+            )}
 
             <div className="flex justify-end gap-2 pt-2">
               <button
@@ -354,13 +682,13 @@ export default function TasksView({ tags }: { tags: TagDto[] }) {
                 onClick={() => setShowModal(false)}
                 className="px-4 py-2 rounded-xl text-sm text-slate-400 hover:text-white"
               >
-                Cancelar
+                {t.cancel}
               </button>
               <button
                 type="submit"
                 className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-sm font-medium text-white"
               >
-                Guardar
+                {t.save}
               </button>
             </div>
           </form>
