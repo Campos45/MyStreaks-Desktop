@@ -3,6 +3,8 @@ mod crypto;
 mod db;
 mod importer;
 mod notifications;
+mod oauth;
+mod sync_client;
 mod tray;
 
 use commands::AppState;
@@ -23,10 +25,12 @@ pub fn run() {
             let app_dir = commands::init_app_dir(app.handle())?;
             app.manage(AppState {
                 db: Mutex::new(None),
+                dek: Mutex::new(None),
                 app_dir,
             });
             tray::setup_tray(app.handle())?;
             notifications::start_notification_scheduler(app.handle().clone());
+            sync_client::start_auto_sync_scheduler(app.handle().clone());
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -38,6 +42,8 @@ pub fn run() {
             commands::unlock_vault,
             commands::lock_vault,
             commands::change_master_password,
+            commands::recover_local_vault,
+            commands::restore_from_server_bundle,
             commands::import_android_backup,
             commands::export_android_backup,
             commands::get_tags,
@@ -61,6 +67,16 @@ pub fn run() {
             commands::get_lists,
             commands::upsert_list,
             commands::delete_list,
+            commands::get_sync_config,
+            commands::save_server_url,
+            commands::auth_with_google_token,
+            commands::login_google_oauth,
+            commands::logout_sync,
+            commands::sync_now,
+            commands::get_sync_conflicts,
+            commands::resolve_sync_conflicts,
+            commands::get_server_backup_status,
+            commands::trigger_server_backup,
         ])
         .run(tauri::generate_context!())
         .expect("error while running MyStreaks Desktop");

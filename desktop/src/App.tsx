@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import {
   Flame,
   CheckSquare,
@@ -18,7 +19,8 @@ import WeekView from "./components/WeekView";
 import DiaryView from "./components/DiaryView";
 import ListsView from "./components/ListsView";
 import SettingsView from "./components/SettingsView";
-import type { TagDto } from "./types";
+import ConflictsModal from "./components/ConflictsModal";
+import type { SyncConflictDto, TagDto } from "./types";
 
 type VaultStatus = {
   is_initialized: boolean;
@@ -48,12 +50,33 @@ export default function App() {
   const [recoveryKey, setRecoveryKey] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
-  const [tags, setTags] = useState<TagDto[]>([]);
 
-  const loadTags = async () => {
+  // Setup mode: create vs restore from server
+  const [setupMode, setSetupMode] = useState<"create" | "restore">("create");
+  const [restoreServerUrl, setRestoreServerUrl] = useState("");
+  const [restoreClientId, setRestoreClientId] = useState("");
+  const [restoreClientSecret, setRestoreClientSecret] = useState("");
+  const [restoreUseRk, setRestoreUseRk] = useState(false);
+  const [restoreSecret, setRestoreSecret] = useState("");
+  const [restoreNewPw, setRestoreNewPw] = useState("");
+
+  // Locked mode: password vs recovery key
+  const [forgotMode, setForgotMode] = useState(false);
+  const [recoverRk, setRecoverRk] = useState("");
+  const [recoverNewPw, setRecoverNewPw] = useState("");
+  const [tags, setTags] = useState<TagDto[]>([]);
+  const [conflicts, setConflicts] = useState<SyncConflictDto[]>([]);
+  const [showConflicts, setShowConflicts] = useState(false);
+  const [syncVersion, setSyncVersion] = useState(0);
+
+  const loadTagsAndConflicts = async () => {
     try {
-      const data = await invoke<TagDto[]>("get_tags");
-      setTags(data);
+      const [tagData, conflictData] = await Promise.all([
+        invoke<TagDto[]>("get_tags"),
+        invoke<SyncConflictDto[]>("get_sync_conflicts"),
+      ]);
+      setTags(tagData);
+      setConflicts(conflictData);
     } catch {
       // Vault locked
     }
@@ -64,7 +87,7 @@ export default function App() {
       const res = await invoke<VaultStatus>("get_vault_status");
       setStatus(res);
       if (res.is_unlocked) {
-        await loadTags();
+        await loadTagsAndConflicts();
       }
     } catch (err) {
       setError(String(err));
@@ -73,6 +96,13 @@ export default function App() {
 
   useEffect(() => {
     refreshStatus();
+    const unlistenPromise = listen("sync-completed", () => {
+      loadTagsAndConflicts();
+      setSyncVersion((v) => v + 1);
+    });
+    return () => {
+      unlistenPromise.then((unlisten) => unlisten());
+    };
   }, []);
 
   const handleSetup = async (e: React.FormEvent) => {
@@ -106,6 +136,50 @@ export default function App() {
     try {
       await invoke("unlock_vault", { password });
       setPassword("");
+      await refreshStatus();
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleRecoverLocal = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setLoading(true);
+    try {
+      await invoke("recover_local_vault", {
+        recoveryKey: recoverRk,
+        newPassword: recoverNewPw,
+      });
+      setRecoverRk("");
+      setRecoverNewPw("");
+      setForgotMode(false);
+      await refreshStatus();
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleRestoreFromServer = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setLoading(true);
+    try {
+      await invoke("restore_from_server_bundle", {
+        serverUrl: restoreServerUrl,
+        googleClientId: restoreClientId,
+        googleClientSecret: restoreClientSecret.trim() || null,
+        secret: restoreSecret,
+        useRecoveryKey: restoreUseRk,
+        newPassword: restoreUseRk ? restoreNewPw : null,
+        deviceName: navigator.platform || "Desktop",
+      });
+      setRestoreSecret("");
+      setRestoreNewPw("");
       await refreshStatus();
     } catch (err) {
       setError(String(err));
@@ -160,18 +234,46 @@ export default function App() {
   if (!status.is_initialized) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-slate-950 p-6">
-        <form
-          onSubmit={handleSetup}
-          className="max-w-md w-full rounded-2xl border border-slate-800 bg-slate-900 p-6 shadow-xl space-y-4"
-        >
+        <div className="max-w-md w-full rounded-2xl border border-slate-800 bg-slate-900 p-6 shadow-xl space-y-4">
           <div className="flex items-center gap-3 text-indigo-400">
             <ShieldCheck className="w-7 h-7" />
             <div>
-              <h1 className="text-lg font-semibold text-white">Criar Cofre MyStreaks</h1>
+              <h1 className="text-lg font-semibold text-white">MyStreaks Desktop</h1>
               <p className="text-xs text-slate-400">
-                Encriptação local SQLCipher + Argon2id
+                Encriptação Zero-Knowledge (SQLCipher + Argon2id)
               </p>
             </div>
+          </div>
+
+          <div className="grid grid-cols-2 gap-2 p-1 rounded-xl bg-slate-950 border border-slate-800">
+            <button
+              type="button"
+              onClick={() => {
+                setSetupMode("create");
+                setError(null);
+              }}
+              className={`py-1.5 rounded-lg text-xs font-medium transition ${
+                setupMode === "create"
+                  ? "bg-indigo-600 text-white"
+                  : "text-slate-400 hover:text-white"
+              }`}
+            >
+              Criar Novo Cofre
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setSetupMode("restore");
+                setError(null);
+              }}
+              className={`py-1.5 rounded-lg text-xs font-medium transition ${
+                setupMode === "restore"
+                  ? "bg-indigo-600 text-white"
+                  : "text-slate-400 hover:text-white"
+              }`}
+            >
+              Restaurar do Servidor
+            </button>
           </div>
 
           {error && (
@@ -181,42 +283,106 @@ export default function App() {
             </div>
           )}
 
-          <div>
-            <label className="block text-xs font-medium text-slate-300 mb-1">
-              Master Password
-            </label>
-            <input
-              type="password"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              placeholder="Mínimo 8 caracteres"
-              className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-sm text-white focus:outline-none focus:border-indigo-500"
-              required
-            />
-          </div>
+          {setupMode === "create" ? (
+            <form onSubmit={handleSetup} className="space-y-4">
+              <div>
+                <label className="block text-xs font-medium text-slate-300 mb-1">
+                  Master Password
+                </label>
+                <input
+                  type="password"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  placeholder="Mínimo 8 caracteres"
+                  className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-sm text-white focus:outline-none focus:border-indigo-500"
+                  required
+                />
+              </div>
 
-          <div>
-            <label className="block text-xs font-medium text-slate-300 mb-1">
-              Confirmar Master Password
-            </label>
-            <input
-              type="password"
-              value={confirmPassword}
-              onChange={(e) => setConfirmPassword(e.target.value)}
-              placeholder="Repete a password"
-              className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-sm text-white focus:outline-none focus:border-indigo-500"
-              required
-            />
-          </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-300 mb-1">
+                  Confirmar Master Password
+                </label>
+                <input
+                  type="password"
+                  value={confirmPassword}
+                  onChange={(e) => setConfirmPassword(e.target.value)}
+                  placeholder="Repete a password"
+                  className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-sm text-white focus:outline-none focus:border-indigo-500"
+                  required
+                />
+              </div>
 
-          <button
-            type="submit"
-            disabled={loading}
-            className="w-full rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 py-2.5 text-sm font-medium text-white transition"
-          >
-            {loading ? "A gerar chaves..." : "Criar Cofre Encriptado"}
-          </button>
-        </form>
+              <button
+                type="submit"
+                disabled={loading}
+                className="w-full rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 py-2.5 text-sm font-medium text-white transition"
+              >
+                {loading ? "A gerar chaves..." : "Criar Cofre Encriptado"}
+              </button>
+            </form>
+          ) : (
+            <form onSubmit={handleRestoreFromServer} className="space-y-3">
+              <input
+                value={restoreServerUrl}
+                onChange={(e) => setRestoreServerUrl(e.target.value)}
+                placeholder="URL Tailscale (ex: http://100.x.y.z:8443)"
+                className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-xs text-white"
+                required
+              />
+              <div className="grid grid-cols-2 gap-2">
+                <input
+                  value={restoreClientId}
+                  onChange={(e) => setRestoreClientId(e.target.value)}
+                  placeholder="Google Client ID"
+                  className="rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-xs text-white"
+                  required
+                />
+                <input
+                  type="password"
+                  value={restoreClientSecret}
+                  onChange={(e) => setRestoreClientSecret(e.target.value)}
+                  placeholder="Client Secret (opc.)"
+                  className="rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-xs text-white"
+                />
+              </div>
+              <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={restoreUseRk}
+                  onChange={(e) => setRestoreUseRk(e.target.checked)}
+                  className="rounded border-slate-700 bg-slate-950"
+                />
+                Usar Recovery Key em vez da Master Password
+              </label>
+              <input
+                type={restoreUseRk ? "text" : "password"}
+                value={restoreSecret}
+                onChange={(e) => setRestoreSecret(e.target.value)}
+                placeholder={restoreUseRk ? "Recovery Key (XXXX-XXXX-...)" : "Master Password"}
+                className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-xs text-white"
+                required
+              />
+              {restoreUseRk && (
+                <input
+                  type="password"
+                  value={restoreNewPw}
+                  onChange={(e) => setRestoreNewPw(e.target.value)}
+                  placeholder="Definir nova Master Password (8+)"
+                  className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-xs text-white"
+                  required
+                />
+              )}
+              <button
+                type="submit"
+                disabled={loading}
+                className="w-full rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 py-2.5 text-sm font-medium text-white transition"
+              >
+                {loading ? "A autenticar e restaurar..." : "Entrar com Google e Restaurar"}
+              </button>
+            </form>
+          )}
+        </div>
       </div>
     );
   }
@@ -224,15 +390,18 @@ export default function App() {
   if (!status.is_unlocked) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-slate-950 p-6">
-        <form
-          onSubmit={handleUnlock}
-          className="max-w-sm w-full rounded-2xl border border-slate-800 bg-slate-900 p-6 shadow-xl space-y-4"
-        >
+        <div className="max-w-sm w-full rounded-2xl border border-slate-800 bg-slate-900 p-6 shadow-xl space-y-4">
           <div className="flex items-center gap-3 text-indigo-400">
             <Lock className="w-6 h-6" />
             <div>
-              <h1 className="text-lg font-semibold text-white">Cofre Bloqueado</h1>
-              <p className="text-xs text-slate-400">Introduz a tua Master Password</p>
+              <h1 className="text-lg font-semibold text-white">
+                {forgotMode ? "Recuperar Cofre" : "Cofre Bloqueado"}
+              </h1>
+              <p className="text-xs text-slate-400">
+                {forgotMode
+                  ? "Introduz a Recovery Key e define uma nova password"
+                  : "Introduz a tua Master Password"}
+              </p>
             </div>
           </div>
 
@@ -242,24 +411,66 @@ export default function App() {
             </div>
           )}
 
-          <input
-            type="password"
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-            placeholder="Master Password"
-            className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-sm text-white focus:outline-none focus:border-indigo-500"
-            autoFocus
-            required
-          />
+          {!forgotMode ? (
+            <form onSubmit={handleUnlock} className="space-y-3">
+              <input
+                type="password"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder="Master Password"
+                className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-sm text-white focus:outline-none focus:border-indigo-500"
+                autoFocus
+                required
+              />
+              <button
+                type="submit"
+                disabled={loading}
+                className="w-full rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 py-2.5 text-sm font-medium text-white transition"
+              >
+                {loading ? "A desbloquear..." : "Desbloquear"}
+              </button>
+            </form>
+          ) : (
+            <form onSubmit={handleRecoverLocal} className="space-y-3">
+              <input
+                type="text"
+                value={recoverRk}
+                onChange={(e) => setRecoverRk(e.target.value)}
+                placeholder="Recovery Key (XXXX-XXXX-...)"
+                className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-xs text-white"
+                required
+              />
+              <input
+                type="password"
+                value={recoverNewPw}
+                onChange={(e) => setRecoverNewPw(e.target.value)}
+                placeholder="Nova Master Password (8+)"
+                className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-xs text-white"
+                required
+              />
+              <button
+                type="submit"
+                disabled={loading}
+                className="w-full rounded-xl bg-amber-600 hover:bg-amber-500 disabled:opacity-50 py-2.5 text-sm font-medium text-white transition"
+              >
+                {loading ? "A recuperar..." : "Recuperar e Desbloquear"}
+              </button>
+            </form>
+          )}
 
           <button
-            type="submit"
-            disabled={loading}
-            className="w-full rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 py-2.5 text-sm font-medium text-white transition"
+            type="button"
+            onClick={() => {
+              setForgotMode(!forgotMode);
+              setError(null);
+            }}
+            className="w-full text-center text-xs text-indigo-400 hover:text-indigo-300"
           >
-            {loading ? "A desbloquear..." : "Desbloquear"}
+            {forgotMode
+              ? "Voltar para Master Password"
+              : "Esqueci a Master Password (usar Recovery Key)"}
           </button>
-        </form>
+        </div>
       </div>
     );
   }
@@ -293,25 +504,49 @@ export default function App() {
           </nav>
         </div>
 
-        <button
-          onClick={handleLock}
-          className="flex items-center gap-2 px-3 py-2 rounded-xl text-xs text-slate-400 hover:text-white hover:bg-slate-800/70 transition"
-        >
-          <Lock className="w-4 h-4" />
-          Bloquear Cofre
-        </button>
+        <div className="space-y-1.5">
+          {conflicts.length > 0 && (
+            <button
+              onClick={() => setShowConflicts(true)}
+              className="w-full flex items-center justify-between px-3 py-2 rounded-xl text-xs font-medium bg-amber-500/15 text-amber-300 border border-amber-500/30 hover:bg-amber-500/25 transition"
+            >
+              <span className="flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4" />
+                Conflitos
+              </span>
+              <span className="px-1.5 py-0.5 rounded-md bg-amber-500/30 text-[11px]">
+                {conflicts.length}
+              </span>
+            </button>
+          )}
+          <button
+            onClick={handleLock}
+            className="w-full flex items-center gap-2 px-3 py-2 rounded-xl text-xs text-slate-400 hover:text-white hover:bg-slate-800/70 transition"
+          >
+            <Lock className="w-4 h-4" />
+            Bloquear Cofre
+          </button>
+        </div>
       </aside>
 
       <main className="flex-1 p-8 overflow-y-auto">
-        {activeTab === "streaks" && <StreaksView tags={tags} />}
-        {activeTab === "tasks" && <TasksView tags={tags} />}
-        {activeTab === "week" && <WeekView />}
-        {activeTab === "diary" && <DiaryView />}
-        {activeTab === "lists" && <ListsView tags={tags} />}
+        {activeTab === "streaks" && <StreaksView key={`s-${syncVersion}`} tags={tags} />}
+        {activeTab === "tasks" && <TasksView key={`t-${syncVersion}`} tags={tags} />}
+        {activeTab === "week" && <WeekView key={`w-${syncVersion}`} />}
+        {activeTab === "diary" && <DiaryView key={`d-${syncVersion}`} />}
+        {activeTab === "lists" && <ListsView key={`l-${syncVersion}`} tags={tags} />}
         {activeTab === "settings" && (
-          <SettingsView tags={tags} onImported={loadTags} onLock={handleLock} />
+          <SettingsView tags={tags} onImported={loadTagsAndConflicts} onLock={handleLock} />
         )}
       </main>
+
+      {showConflicts && (
+        <ConflictsModal
+          conflicts={conflicts}
+          onClose={() => setShowConflicts(false)}
+          onResolved={loadTagsAndConflicts}
+        />
+      )}
     </div>
   );
 }

@@ -1,6 +1,10 @@
 use crate::crypto;
 use crate::db;
 use crate::importer::{self, ImportSummary};
+use crate::oauth;
+use crate::sync_client::{
+    self, BackupSlotDto, SyncConfigDto, SyncConflictDto, SyncResultDto,
+};
 use chrono::{Datelike, Duration, Local, NaiveDate, TimeZone};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
@@ -12,6 +16,7 @@ use uuid::Uuid;
 
 pub struct AppState {
     pub db: Mutex<Option<Connection>>,
+    pub dek: Mutex<Option<[u8; 32]>>,
     pub app_dir: PathBuf,
 }
 
@@ -213,10 +218,12 @@ pub fn get_vault_status(state: State<'_, AppState>) -> Result<VaultStatus, Strin
     let is_initialized = cfg_path.exists();
 
     let mut db_guard = state.db.lock().map_err(|e| e.to_string())?;
+    let mut dek_guard = state.dek.lock().map_err(|e| e.to_string())?;
     if db_guard.is_none() && is_initialized {
         if let Some(dek) = crypto::load_dek_from_keyring() {
             if let Ok(conn) = db::open_encrypted_db(&db_file_path(&state.app_dir), &dek) {
                 *db_guard = Some(conn);
+                *dek_guard = Some(dek);
             }
         }
     }
@@ -242,6 +249,8 @@ pub fn setup_vault(state: State<'_, AppState>, password: String) -> Result<Setup
 
     let mut db_guard = state.db.lock().map_err(|e| e.to_string())?;
     *db_guard = Some(conn);
+    let mut dek_guard = state.dek.lock().map_err(|e| e.to_string())?;
+    *dek_guard = Some(dek);
 
     Ok(SetupResponse { recovery_key })
 }
@@ -254,6 +263,8 @@ pub fn unlock_vault(state: State<'_, AppState>, password: String) -> Result<(), 
 
     let mut db_guard = state.db.lock().map_err(|e| e.to_string())?;
     *db_guard = Some(conn);
+    let mut dek_guard = state.dek.lock().map_err(|e| e.to_string())?;
+    *dek_guard = Some(dek);
     Ok(())
 }
 
@@ -261,6 +272,8 @@ pub fn unlock_vault(state: State<'_, AppState>, password: String) -> Result<(), 
 pub fn lock_vault(state: State<'_, AppState>) -> Result<(), String> {
     let mut db_guard = state.db.lock().map_err(|e| e.to_string())?;
     *db_guard = None;
+    let mut dek_guard = state.dek.lock().map_err(|e| e.to_string())?;
+    *dek_guard = None;
     crypto::clear_dek_from_keyring();
     Ok(())
 }
@@ -272,7 +285,89 @@ pub fn change_master_password(
     new_password: String,
 ) -> Result<(), String> {
     let cfg_path = vault_config_path(&state.app_dir);
-    crypto::change_master_password(&cfg_path, &current_password, &new_password)
+    crypto::change_master_password(&cfg_path, &current_password, &new_password)?;
+    if let Ok(db_guard) = state.db.lock() {
+        if let Some(conn) = db_guard.as_ref() {
+            let _ = sync_client::upload_key_bundle(conn, &cfg_path);
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn recover_local_vault(
+    state: State<'_, AppState>,
+    recovery_key: String,
+    new_password: String,
+) -> Result<(), String> {
+    let cfg_path = vault_config_path(&state.app_dir);
+    let dek = crypto::recover_vault_with_recovery_key(&cfg_path, &recovery_key, &new_password)?;
+    let conn = db::open_encrypted_db(&db_file_path(&state.app_dir), &dek)?;
+
+    let _ = sync_client::upload_key_bundle(&conn, &cfg_path);
+
+    let mut db_guard = state.db.lock().map_err(|e| e.to_string())?;
+    *db_guard = Some(conn);
+    let mut dek_guard = state.dek.lock().map_err(|e| e.to_string())?;
+    *dek_guard = Some(dek);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn restore_from_server_bundle(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    server_url: String,
+    google_client_id: String,
+    google_client_secret: Option<String>,
+    secret: String,
+    use_recovery_key: bool,
+    new_password: Option<String>,
+    device_name: String,
+) -> Result<(), String> {
+    let cfg_path = vault_config_path(&state.app_dir);
+    if cfg_path.exists() {
+        return Err("Já existe um cofre inicializado neste dispositivo.".into());
+    }
+
+    let cid = google_client_id.clone();
+    let csec = google_client_secret.clone();
+    let id_token = tauri::async_runtime::spawn_blocking(move || {
+        oauth::run_google_loopback_oauth(&cid, csec.as_deref())
+    })
+    .await
+    .map_err(|e| format!("Erro na tarefa OAuth: {e}"))??;
+
+    let s_url = server_url.clone();
+    let dev = device_name.clone();
+    let (auth, bundle) = tauri::async_runtime::spawn_blocking(move || {
+        sync_client::authenticate_and_fetch_bundle(&s_url, &id_token, &dev)
+    })
+    .await
+    .map_err(|e| format!("Erro ao obter cofre do servidor: {e}"))??;
+
+    let dek = crypto::restore_vault_from_bundle(
+        &cfg_path,
+        bundle,
+        &secret,
+        use_recovery_key,
+        new_password.as_deref(),
+    )?;
+    let conn = db::open_encrypted_db(&db_file_path(&state.app_dir), &dek)?;
+    sync_client::save_restored_session(&conn, &server_url, &google_client_id, &auth)?;
+
+    if use_recovery_key && new_password.is_some() {
+        let _ = sync_client::upload_key_bundle(&conn, &cfg_path);
+    }
+
+    // Pull all E2EE records from server immediately
+    let _ = sync_client::sync_now(&app, &conn, &dek);
+
+    let mut db_guard = state.db.lock().map_err(|e| e.to_string())?;
+    *db_guard = Some(conn);
+    let mut dek_guard = state.dek.lock().map_err(|e| e.to_string())?;
+    *dek_guard = Some(dek);
+    Ok(())
 }
 
 #[tauri::command]
@@ -930,6 +1025,114 @@ pub fn init_app_dir(app: &AppHandle) -> Result<PathBuf, String> {
     app.path()
         .app_data_dir()
         .map_err(|e| format!("Failed to resolve app_data_dir: {e}"))
+}
+
+#[tauri::command]
+pub fn get_sync_config(state: State<'_, AppState>) -> Result<SyncConfigDto, String> {
+    let db_guard = state.db.lock().map_err(|e| e.to_string())?;
+    let conn = db_guard.as_ref().ok_or("Cofre bloqueado.")?;
+    Ok(sync_client::get_sync_config(conn))
+}
+
+#[tauri::command]
+pub fn save_server_url(state: State<'_, AppState>, server_url: String) -> Result<(), String> {
+    let db_guard = state.db.lock().map_err(|e| e.to_string())?;
+    let conn = db_guard.as_ref().ok_or("Cofre bloqueado.")?;
+    sync_client::save_server_url(conn, &server_url)
+}
+
+#[tauri::command]
+pub fn auth_with_google_token(
+    state: State<'_, AppState>,
+    server_url: String,
+    id_token: String,
+    device_name: String,
+) -> Result<SyncConfigDto, String> {
+    let db_guard = state.db.lock().map_err(|e| e.to_string())?;
+    let conn = db_guard.as_ref().ok_or("Cofre bloqueado.")?;
+    let cfg = sync_client::auth_with_google_token(conn, &server_url, &id_token, &device_name)?;
+    let cfg_path = vault_config_path(&state.app_dir);
+    let _ = sync_client::upload_key_bundle(conn, &cfg_path);
+    Ok(cfg)
+}
+
+#[tauri::command]
+pub async fn login_google_oauth(
+    state: State<'_, AppState>,
+    server_url: String,
+    google_client_id: String,
+    google_client_secret: Option<String>,
+    device_name: String,
+) -> Result<SyncConfigDto, String> {
+    {
+        let db_guard = state.db.lock().map_err(|e| e.to_string())?;
+        let conn = db_guard.as_ref().ok_or("Cofre bloqueado.")?;
+        sync_client::save_server_url(conn, &server_url)?;
+        sync_client::save_oauth_client_id(conn, &google_client_id)?;
+    }
+
+    let cid = google_client_id.clone();
+    let csec = google_client_secret.clone();
+    let id_token = tauri::async_runtime::spawn_blocking(move || {
+        oauth::run_google_loopback_oauth(&cid, csec.as_deref())
+    })
+    .await
+    .map_err(|e| format!("Erro na tarefa OAuth: {e}"))??;
+
+    let db_guard = state.db.lock().map_err(|e| e.to_string())?;
+    let conn = db_guard.as_ref().ok_or("Cofre bloqueado.")?;
+    let cfg = sync_client::auth_with_google_token(conn, &server_url, &id_token, &device_name)?;
+    let cfg_path = vault_config_path(&state.app_dir);
+    let _ = sync_client::upload_key_bundle(conn, &cfg_path);
+    Ok(cfg)
+}
+
+#[tauri::command]
+pub fn logout_sync(state: State<'_, AppState>) -> Result<(), String> {
+    let db_guard = state.db.lock().map_err(|e| e.to_string())?;
+    let conn = db_guard.as_ref().ok_or("Cofre bloqueado.")?;
+    sync_client::logout_sync(conn)
+}
+
+#[tauri::command]
+pub fn sync_now(app: AppHandle, state: State<'_, AppState>) -> Result<SyncResultDto, String> {
+    let db_guard = state.db.lock().map_err(|e| e.to_string())?;
+    let conn = db_guard.as_ref().ok_or("Cofre bloqueado.")?;
+    let dek_guard = state.dek.lock().map_err(|e| e.to_string())?;
+    let dek = dek_guard.as_ref().ok_or("Chave de encriptação indisponível.")?;
+    sync_client::sync_now(&app, conn, dek)
+}
+
+#[tauri::command]
+pub fn get_sync_conflicts(state: State<'_, AppState>) -> Result<Vec<SyncConflictDto>, String> {
+    let db_guard = state.db.lock().map_err(|e| e.to_string())?;
+    let conn = db_guard.as_ref().ok_or("Cofre bloqueado.")?;
+    sync_client::get_sync_conflicts(conn)
+}
+
+#[tauri::command]
+pub fn resolve_sync_conflicts(
+    state: State<'_, AppState>,
+    accepted_ids: Vec<i64>,
+    rejected_ids: Vec<i64>,
+) -> Result<(), String> {
+    let db_guard = state.db.lock().map_err(|e| e.to_string())?;
+    let conn = db_guard.as_ref().ok_or("Cofre bloqueado.")?;
+    sync_client::resolve_sync_conflicts(conn, accepted_ids, rejected_ids)
+}
+
+#[tauri::command]
+pub fn get_server_backup_status(state: State<'_, AppState>) -> Result<Vec<BackupSlotDto>, String> {
+    let db_guard = state.db.lock().map_err(|e| e.to_string())?;
+    let conn = db_guard.as_ref().ok_or("Cofre bloqueado.")?;
+    sync_client::get_server_backup_status(conn)
+}
+
+#[tauri::command]
+pub fn trigger_server_backup(state: State<'_, AppState>) -> Result<(), String> {
+    let db_guard = state.db.lock().map_err(|e| e.to_string())?;
+    let conn = db_guard.as_ref().ok_or("Cofre bloqueado.")?;
+    sync_client::trigger_server_backup(conn)
 }
 
 #[cfg(test)]

@@ -167,6 +167,82 @@ pub fn change_master_password(
     Ok(())
 }
 
+pub fn read_vault_config(config_path: &Path) -> Result<VaultConfig, String> {
+    let raw = fs::read_to_string(config_path).map_err(|e| format!("Vault config missing: {e}"))?;
+    serde_json::from_str(&raw).map_err(|e| e.to_string())
+}
+
+pub fn recover_vault_with_recovery_key(
+    config_path: &Path,
+    recovery_key: &str,
+    new_password: &str,
+) -> Result<[u8; 32], String> {
+    if new_password.len() < 8 {
+        return Err("A nova Master Password deve ter pelo menos 8 caracteres.".into());
+    }
+    let mut cfg = read_vault_config(config_path)?;
+    let normalized_rk = recovery_key.trim().to_uppercase();
+    let rec_salt = B64.decode(&cfg.recovery_salt_b64).map_err(|e| e.to_string())?;
+    let rec_kek = derive_kek(&normalized_rk, &rec_salt)?;
+    let dek = unwrap_key(&cfg.wrapped_dek_recovery_b64, &rec_kek)?;
+
+    let new_salt = random_bytes::<16>();
+    let new_kek = derive_kek(new_password, &new_salt)?;
+    cfg.salt_b64 = B64.encode(new_salt);
+    cfg.wrapped_dek_pw_b64 = wrap_key(&dek, &new_kek)?;
+
+    let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
+    fs::write(config_path, json).map_err(|e| format!("Failed to write vault config: {e}"))?;
+
+    if cfg.auto_unlock_enabled {
+        let _ = save_dek_to_keyring(&dek);
+    }
+    Ok(dek)
+}
+
+pub fn restore_vault_from_bundle(
+    config_path: &Path,
+    mut bundle: VaultConfig,
+    secret: &str,
+    use_recovery_key: bool,
+    new_password: Option<&str>,
+) -> Result<[u8; 32], String> {
+    let dek = if use_recovery_key {
+        let normalized_rk = secret.trim().to_uppercase();
+        let rec_salt = B64
+            .decode(&bundle.recovery_salt_b64)
+            .map_err(|e| e.to_string())?;
+        let rec_kek = derive_kek(&normalized_rk, &rec_salt)?;
+        let dek = unwrap_key(&bundle.wrapped_dek_recovery_b64, &rec_kek)?;
+
+        if let Some(pw) = new_password {
+            if pw.len() < 8 {
+                return Err("A nova Master Password deve ter pelo menos 8 caracteres.".into());
+            }
+            let new_salt = random_bytes::<16>();
+            let new_kek = derive_kek(pw, &new_salt)?;
+            bundle.salt_b64 = B64.encode(new_salt);
+            bundle.wrapped_dek_pw_b64 = wrap_key(&dek, &new_kek)?;
+        }
+        dek
+    } else {
+        let salt = B64.decode(&bundle.salt_b64).map_err(|e| e.to_string())?;
+        let kek = derive_kek(secret, &salt)?;
+        unwrap_key(&bundle.wrapped_dek_pw_b64, &kek)?
+    };
+
+    if let Some(parent) = config_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("Failed to create app dir: {e}"))?;
+    }
+    let json = serde_json::to_string_pretty(&bundle).map_err(|e| e.to_string())?;
+    fs::write(config_path, json).map_err(|e| format!("Failed to write vault config: {e}"))?;
+
+    if bundle.auto_unlock_enabled {
+        let _ = save_dek_to_keyring(&dek);
+    }
+    Ok(dek)
+}
+
 pub fn save_dek_to_keyring(dek: &[u8; 32]) -> Result<(), String> {
     let entry = Entry::new(KEYRING_SERVICE, KEYRING_USER).map_err(|e| e.to_string())?;
     entry
@@ -190,6 +266,34 @@ pub fn clear_dek_from_keyring() {
     if let Ok(entry) = Entry::new(KEYRING_SERVICE, KEYRING_USER) {
         let _ = entry.delete_credential();
     }
+}
+
+pub fn encrypt_e2ee_payload(dek: &[u8; 32], plaintext: &str) -> Result<String, String> {
+    let cipher = Aes256Gcm::new_from_slice(dek).map_err(|e| format!("Cipher init error: {e}"))?;
+    let nonce_bytes = random_bytes::<NONCE_LEN>();
+    let nonce = Nonce::from_slice(&nonce_bytes);
+    let ciphertext = cipher
+        .encrypt(nonce, plaintext.as_bytes())
+        .map_err(|e| format!("E2EE encrypt failed: {e}"))?;
+    let mut payload = Vec::with_capacity(NONCE_LEN + ciphertext.len());
+    payload.extend_from_slice(&nonce_bytes);
+    payload.extend_from_slice(&ciphertext);
+    Ok(B64.encode(payload))
+}
+
+pub fn decrypt_e2ee_payload(dek: &[u8; 32], ciphertext_b64: &str) -> Result<String, String> {
+    let payload = B64
+        .decode(ciphertext_b64)
+        .map_err(|e| format!("Base64 decode error: {e}"))?;
+    if payload.len() <= NONCE_LEN {
+        return Err("Invalid E2EE payload".into());
+    }
+    let (nonce_bytes, ciphertext) = payload.split_at(NONCE_LEN);
+    let cipher = Aes256Gcm::new_from_slice(dek).map_err(|e| format!("Cipher init error: {e}"))?;
+    let plain = cipher
+        .decrypt(Nonce::from_slice(nonce_bytes), ciphertext)
+        .map_err(|_| "Falha ao decifrar registo E2EE (DEK incorreta?).".to_string())?;
+    String::from_utf8(plain).map_err(|e| format!("UTF-8 decode error: {e}"))
 }
 
 #[cfg(test)]
@@ -228,6 +332,27 @@ mod tests {
         let dek_after_change = unlock_with_password(&cfg_path, "NovaPassword456").unwrap();
         assert_eq!(dek_initial, dek_after_change);
 
+        // Recover with Recovery Key & set third password
+        let dek_recovered =
+            recover_vault_with_recovery_key(&cfg_path, &recovery, "RecoveredPass789").unwrap();
+        assert_eq!(dek_initial, dek_recovered);
+        let dek_third = unlock_with_password(&cfg_path, "RecoveredPass789").unwrap();
+        assert_eq!(dek_initial, dek_third);
+
+        // Cross-device bundle restore on a fresh directory
+        let bundle = read_vault_config(&cfg_path).unwrap();
+        let dir2 = std::env::temp_dir().join(format!("mystreaks_restore_{}", Uuid::new_v4()));
+        let cfg_path2 = dir2.join("vault.json");
+        let dek_restored =
+            restore_vault_from_bundle(&cfg_path2, bundle, &recovery, true, Some("PC2Pass999"))
+                .unwrap();
+        assert_eq!(dek_initial, dek_restored);
+        assert_eq!(
+            dek_initial,
+            unlock_with_password(&cfg_path2, "PC2Pass999").unwrap()
+        );
+
         let _ = fs::remove_dir_all(dir);
+        let _ = fs::remove_dir_all(dir2);
     }
 }

@@ -69,3 +69,37 @@ export interface ImportSummary {
   lists: number;
   diary_entries: number;
 }
+
+export interface SyncConfigDto {
+  server_url: string;
+  google_client_id: string;
+  email: string | null;
+  last_revision: number;
+  is_authenticated: boolean;
+}
+
+export interface SyncResultDto {
+  pushed: number;
+  pulled: number;
+  conflicts_created: number;
+  latest_revision: number;
+}
+
+export interface SyncConflictDto {
+  id: number;
+  entity_type: string;
+  entity_sync_id: string;
+  field_name: string;
+  description: string;
+  local_value: string | null;
+  remote_value: string | null;
+  created_at: number;
+}
+
+export interface BackupSlotDto {
+  slot: number;
+  exists: boolean;
+  sizeBytes: number;
+  sha256Valid: boolean;
+  modifiedAt: string | null;
+}

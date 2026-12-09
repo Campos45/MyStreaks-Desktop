@@ -10,8 +10,18 @@ import {
   AlertTriangle,
   KeyRound,
   Power,
+  Cloud,
+  RefreshCw,
+  HardDrive,
+  LogOut,
 } from "lucide-react";
-import type { ImportSummary, TagDto } from "../types";
+import type {
+  BackupSlotDto,
+  ImportSummary,
+  SyncConfigDto,
+  SyncResultDto,
+  TagDto,
+} from "../types";
 
 export default function SettingsView({
   tags,
@@ -35,11 +45,97 @@ export default function SettingsView({
   const [autostart, setAutostart] = useState(false);
   const [exportMsg, setExportMsg] = useState<string | null>(null);
 
+  const [syncCfg, setSyncCfg] = useState<SyncConfigDto | null>(null);
+  const [serverUrl, setServerUrl] = useState("");
+  const [googleClientId, setGoogleClientId] = useState("");
+  const [googleClientSecret, setGoogleClientSecret] = useState("");
+  const [oauthPending, setOauthPending] = useState(false);
+  const [syncing, setSyncing] = useState(false);
+  const [syncMsg, setSyncMsg] = useState<string | null>(null);
+  const [backupSlots, setBackupSlots] = useState<BackupSlotDto[]>([]);
+
+  const loadSyncState = async () => {
+    try {
+      const cfg = await invoke<SyncConfigDto>("get_sync_config");
+      setSyncCfg(cfg);
+      setServerUrl(cfg.server_url);
+      if (cfg.google_client_id) setGoogleClientId(cfg.google_client_id);
+      if (cfg.is_authenticated) {
+        const slots = await invoke<BackupSlotDto[]>("get_server_backup_status");
+        setBackupSlots(slots);
+      } else {
+        setBackupSlots([]);
+      }
+    } catch {
+      // Offline or unconfigured
+    }
+  };
+
   useEffect(() => {
     isEnabled()
       .then(setAutostart)
       .catch(() => {});
+    loadSyncState();
   }, []);
+
+  const handleGoogleOAuth = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setSyncMsg(null);
+    setOauthPending(true);
+    try {
+      const cfg = await invoke<SyncConfigDto>("login_google_oauth", {
+        serverUrl,
+        googleClientId,
+        googleClientSecret: googleClientSecret.trim() || null,
+        deviceName: navigator.platform || "Desktop",
+      });
+      setSyncCfg(cfg);
+      setGoogleClientSecret("");
+      setSyncMsg(`Autenticado como ${cfg.email}`);
+      await loadSyncState();
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setOauthPending(false);
+    }
+  };
+
+  const handleLogoutSync = async () => {
+    await invoke("logout_sync");
+    setSyncMsg("Sessão desligada.");
+    await loadSyncState();
+  };
+
+  const handleSyncNow = async () => {
+    setError(null);
+    setSyncMsg(null);
+    setSyncing(true);
+    try {
+      await invoke("save_server_url", { serverUrl });
+      const res = await invoke<SyncResultDto>("sync_now");
+      setSyncMsg(
+        `Sync concluído: ${res.pushed} enviados, ${res.pulled} recebidos, ${res.conflicts_created} conflito(s).`
+      );
+      await onImported();
+      await loadSyncState();
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setSyncing(false);
+    }
+  };
+
+  const handleRunServerBackup = async () => {
+    setError(null);
+    try {
+      await invoke("trigger_server_backup");
+      await loadSyncState();
+      setSyncMsg("Backup rotativo (3 ficheiros SHA-256) executado no servidor.");
+    } catch (err) {
+      setError(String(err));
+    }
+  };
 
   const handleToggleAutostart = async () => {
     try {
@@ -200,6 +296,114 @@ export default function SettingsView({
                 {t.name} ({t.type})
               </span>
             ))}
+          </div>
+        )}
+      </div>
+
+      <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5 space-y-4">
+        <div className="flex items-center justify-between">
+          <div className="flex items-center gap-2 text-white font-semibold">
+            <Cloud className="w-4 h-4 text-indigo-400" />
+            <h3>Sincronização E2EE (CasaOS / Tailscale)</h3>
+          </div>
+          {syncCfg?.is_authenticated && (
+            <span className="text-xs px-2.5 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300">
+              {syncCfg.email} • rev {syncCfg.last_revision}
+            </span>
+          )}
+        </div>
+
+        <form onSubmit={handleGoogleOAuth} className="space-y-2.5">
+          <input
+            value={serverUrl}
+            onChange={(e) => setServerUrl(e.target.value)}
+            placeholder="URL Tailscale (ex: http://100.x.y.z:8443)"
+            className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-xs text-white"
+            required
+          />
+          {!syncCfg?.is_authenticated && (
+            <>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <input
+                  value={googleClientId}
+                  onChange={(e) => setGoogleClientId(e.target.value)}
+                  placeholder="Google Client ID (Desktop OAuth)"
+                  className="rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-xs text-white"
+                  required
+                />
+                <input
+                  type="password"
+                  value={googleClientSecret}
+                  onChange={(e) => setGoogleClientSecret(e.target.value)}
+                  placeholder="Client Secret (se exigido pela Google)"
+                  className="rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-xs text-white"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={oauthPending}
+                className="rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 px-4 py-2 text-xs font-medium text-white"
+              >
+                {oauthPending
+                  ? "A aguardar login no browser..."
+                  : "Entrar com Google (Browser)"}
+              </button>
+            </>
+          )}
+        </form>
+
+        {syncCfg?.is_authenticated && (
+          <div className="space-y-3">
+            <div className="flex flex-wrap gap-2">
+              <button
+                onClick={handleSyncNow}
+                disabled={syncing}
+                className="flex items-center gap-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 px-4 py-2 text-xs font-medium text-white"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${syncing ? "animate-spin" : ""}`} />
+                {syncing ? "A sincronizar..." : "Sincronizar Agora"}
+              </button>
+              <button
+                onClick={handleRunServerBackup}
+                className="flex items-center gap-2 rounded-xl bg-slate-800 hover:bg-slate-700 px-4 py-2 text-xs font-medium text-white"
+              >
+                <HardDrive className="w-3.5 h-3.5" />
+                Forçar Backup no Servidor
+              </button>
+              <button
+                onClick={handleLogoutSync}
+                className="flex items-center gap-2 rounded-xl bg-slate-800 hover:bg-red-900/50 px-3 py-2 text-xs font-medium text-slate-300 hover:text-red-200"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+                Desligar Conta
+              </button>
+            </div>
+
+            {backupSlots.length > 0 && (
+              <div className="grid grid-cols-3 gap-2 pt-1">
+                {backupSlots.map((slot) => (
+                  <div
+                    key={slot.slot}
+                    className="rounded-xl border border-slate-800 bg-slate-950/60 p-2.5 text-[11px]"
+                  >
+                    <div className="font-semibold text-white">Backup #{slot.slot}</div>
+                    <div className={slot.sha256Valid ? "text-emerald-400" : "text-slate-500"}>
+                      {slot.exists
+                        ? slot.sha256Valid
+                          ? `SHA-256 OK (${Math.round(slot.sizeBytes / 1024)} KB)`
+                          : "SHA-256 Inválido"
+                        : "Vazio"}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        {syncMsg && (
+          <div className="rounded-xl bg-emerald-500/10 border border-emerald-500/30 p-2.5 text-xs text-emerald-300">
+            {syncMsg}
           </div>
         )}
       </div>
