@@ -412,13 +412,25 @@ pub fn import_backup_file(conn: &mut Connection, path: &Path) -> Result<ImportSu
     if let Some(entries) = backup.diary_entries {
         for d in entries {
             let date_iso = millis_to_iso_date(d.date_millis);
-            let sync_id = d
+            let mut sync_id = d
                 .sync_id
                 .as_deref()
                 .map(str::trim)
                 .filter(|id| !id.is_empty())
                 .map(String::from)
                 .unwrap_or_else(|| deterministic_sync_id("diary", &date_iso));
+            let conflict_date: Option<String> = tx
+                .query_row(
+                    "SELECT date_iso FROM diary_entries WHERE sync_id = ?1 LIMIT 1",
+                    params![sync_id],
+                    |r| r.get(0),
+                )
+                .ok();
+            if let Some(existing_date) = conflict_date {
+                if existing_date != date_iso {
+                    sync_id = uuid::Uuid::new_v4().to_string();
+                }
+            }
             let updated_at = d.updated_at.unwrap_or(now);
             tx.execute(
                 "INSERT INTO diary_entries (sync_id, date_iso, content, mood, updated_at, is_dirty)
