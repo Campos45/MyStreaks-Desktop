@@ -133,6 +133,24 @@ pub struct ListDto {
     pub updated_at: i64,
 }
 
+#[derive(Serialize)]
+pub struct AppLogDto {
+    pub sync_id: String,
+    #[serde(rename = "type")]
+    pub log_type: String,
+    pub message: String,
+    pub created_at: i64,
+}
+
+#[derive(Serialize)]
+pub struct MedalDto {
+    pub title: String,
+    pub description: String,
+    pub icon: String,
+    pub unlocked: bool,
+    pub detail: Option<String>,
+}
+
 #[derive(Deserialize)]
 pub struct UpsertListInput {
     pub sync_id: Option<String>,
@@ -150,6 +168,18 @@ fn vault_config_path(app_dir: &Path) -> PathBuf {
 
 fn db_file_path(app_dir: &Path) -> PathBuf {
     app_dir.join("mystreaks.db")
+}
+
+fn log_action(conn: &Connection, log_type: &str, message: &str) {
+    let _ = conn.execute(
+        "INSERT INTO app_logs (sync_id, type, message, created_at) VALUES (?1, ?2, ?3, ?4)",
+        params![
+            Uuid::new_v4().to_string(),
+            log_type,
+            message,
+            chrono::Utc::now().timestamp_millis()
+        ],
+    );
 }
 
 fn period_start(date: NaiveDate, streak_type: &str) -> NaiveDate {
@@ -479,6 +509,7 @@ pub fn create_streak(state: State<'_, AppState>, input: CreateStreakInput) -> Re
     )
     .map_err(|e| e.to_string())?;
 
+    log_action(conn, "STREAK_NOVA", &format!("Criou a streak '{name}'"));
     Ok(sync_id)
 }
 
@@ -663,6 +694,7 @@ pub fn create_task(state: State<'_, AppState>, input: CreateTaskInput) -> Result
     }
 
     tx.commit().map_err(|e| e.to_string())?;
+    log_action(conn, "TAREFA_NOVA", &format!("Criou a tarefa '{name}'"));
     Ok(task_sync_id)
 }
 
@@ -1005,6 +1037,7 @@ pub fn upsert_list(
     )
     .map_err(|e| e.to_string())?;
 
+    log_action(conn, "LISTA", &format!("Guardou a nota '{title}'"));
     Ok(sync_id)
 }
 
@@ -1133,6 +1166,172 @@ pub fn trigger_server_backup(state: State<'_, AppState>) -> Result<(), String> {
     let db_guard = state.db.lock().map_err(|e| e.to_string())?;
     let conn = db_guard.as_ref().ok_or("Cofre bloqueado.")?;
     sync_client::trigger_server_backup(conn)
+}
+
+#[tauri::command]
+pub fn get_app_logs(state: State<'_, AppState>) -> Result<Vec<AppLogDto>, String> {
+    let db_guard = state.db.lock().map_err(|e| e.to_string())?;
+    let conn = db_guard.as_ref().ok_or("Cofre bloqueado.")?;
+    let mut stmt = conn
+        .prepare("SELECT sync_id, type, message, created_at FROM app_logs ORDER BY created_at DESC LIMIT 200")
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(AppLogDto {
+                sync_id: r.get(0)?,
+                log_type: r.get(1)?,
+                message: r.get(2)?,
+                created_at: r.get(3)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+}
+
+fn compute_max_streak_ever(completed_dates: &[i64], streak_type: &str) -> i32 {
+    if completed_dates.is_empty() {
+        return 0;
+    }
+    let mut periods: Vec<NaiveDate> = completed_dates
+        .iter()
+        .filter_map(|ms| Local.timestamp_millis_opt(*ms).single())
+        .map(|dt| period_start(dt.date_naive(), streak_type))
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    periods.sort();
+
+    let mut max_s = 0;
+    let mut cur_s = 0;
+    let mut prev: Option<NaiveDate> = None;
+
+    for p in periods {
+        if let Some(pr) = prev {
+            if prev_period(p, streak_type) == pr {
+                cur_s += 1;
+            } else {
+                cur_s = 1;
+            }
+        } else {
+            cur_s = 1;
+        }
+        if cur_s > max_s {
+            max_s = cur_s;
+        }
+        prev = Some(p);
+    }
+    max_s
+}
+
+#[tauri::command]
+pub fn get_medals(state: State<'_, AppState>) -> Result<Vec<MedalDto>, String> {
+    use chrono::{Timelike, Weekday};
+
+    let db_guard = state.db.lock().map_err(|e| e.to_string())?;
+    let conn = db_guard.as_ref().ok_or("Cofre bloqueado.")?;
+
+    let mut max_streak_ever = 0;
+    let mut best_streak_name: Option<String> = None;
+
+    {
+        let mut stmt = conn
+            .prepare("SELECT name, type, completed_dates_json FROM streaks WHERE deleted_at IS NULL")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+
+        for (name, stype, json) in rows.flatten() {
+            let dates: Vec<i64> = serde_json::from_str(&json).unwrap_or_default();
+            let best = compute_max_streak_ever(&dates, &stype);
+            if best > max_streak_ever {
+                max_streak_ever = best;
+                best_streak_name = Some(name);
+            }
+        }
+    }
+
+    let mut completed_count = 0usize;
+    let mut first_task_name: Option<String> = None;
+    let mut complex_task_name: Option<String> = None;
+    let mut madrugador_name: Option<String> = None;
+    let mut coruja_name: Option<String> = None;
+    let mut fds_name: Option<String> = None;
+
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT t.sync_id, t.name, t.is_completed, t.completion_date,
+                        (SELECT COUNT(*) FROM subtasks s WHERE s.task_sync_id = t.sync_id AND s.deleted_at IS NULL)
+                 FROM tasks t WHERE t.deleted_at IS NULL",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i32>(2)? != 0,
+                    r.get::<_, Option<i64>>(3)?,
+                    r.get::<_, i64>(4)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+
+        for (name, is_completed, comp_date, sub_count) in rows.flatten() {
+            if sub_count >= 5 && complex_task_name.is_none() {
+                complex_task_name = Some(name.clone());
+            }
+            if is_completed {
+                completed_count += 1;
+                if first_task_name.is_none() {
+                    first_task_name = Some(name.clone());
+                }
+                if let Some(ms) = comp_date {
+                    if let Some(dt) = Local.timestamp_millis_opt(ms).single() {
+                        let hr = dt.hour();
+                        let wd = dt.weekday();
+                        if hr < 8 && madrugador_name.is_none() {
+                            madrugador_name = Some(name.clone());
+                        }
+                        if hr == 23 && coruja_name.is_none() {
+                            coruja_name = Some(name.clone());
+                        }
+                        if (wd == Weekday::Sat || wd == Weekday::Sun) && fds_name.is_none() {
+                            fds_name = Some(name.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let total_tags: i64 = conn
+        .query_row(
+            "SELECT COUNT(DISTINCT LOWER(name)) FROM tags WHERE deleted_at IS NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+
+    Ok(vec![
+        MedalDto { title: "A Faísca".into(), description: "3 dias seguidos".into(), icon: "🔥".into(), unlocked: max_streak_ever >= 3, detail: best_streak_name.clone() },
+        MedalDto { title: "A Fogueira".into(), description: "7 dias seguidos".into(), icon: "⛺".into(), unlocked: max_streak_ever >= 7, detail: best_streak_name.clone() },
+        MedalDto { title: "O Vulcão".into(), description: "30 dias seguidos".into(), icon: "🌋".into(), unlocked: max_streak_ever >= 30, detail: best_streak_name.clone() },
+        MedalDto { title: "Lenda Viva".into(), description: "100 dias seguidos".into(), icon: "👑".into(), unlocked: max_streak_ever >= 100, detail: best_streak_name },
+        MedalDto { title: "Primeiro Passo".into(), description: "1ª tarefa concluída".into(), icon: "🌱".into(), unlocked: completed_count >= 1, detail: first_task_name },
+        MedalDto { title: "A Máquina".into(), description: "50 tarefas concluídas".into(), icon: "⚙️".into(), unlocked: completed_count >= 50, detail: None },
+        MedalDto { title: "Perfeccionista".into(), description: "Tarefa com 5+ passos".into(), icon: "🧩".into(), unlocked: complex_task_name.is_some(), detail: complex_task_name },
+        MedalDto { title: "Mestre da Organização".into(), description: "Usar 3+ Tags".into(), icon: "🎨".into(), unlocked: total_tags >= 3, detail: None },
+        MedalDto { title: "O Madrugador".into(), description: "Tarefa antes das 8h".into(), icon: "🌅".into(), unlocked: madrugador_name.is_some(), detail: madrugador_name },
+        MedalDto { title: "A Coruja".into(), description: "Tarefa na última hora".into(), icon: "🦉".into(), unlocked: coruja_name.is_some(), detail: coruja_name },
+        MedalDto { title: "Fim de Semana".into(), description: "Concluir ao Sáb/Dom".into(), icon: "🦸‍♂️".into(), unlocked: fds_name.is_some(), detail: fds_name },
+    ])
 }
 
 #[cfg(test)]

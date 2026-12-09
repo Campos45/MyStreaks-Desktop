@@ -14,10 +14,19 @@ import {
   RefreshCw,
   HardDrive,
   LogOut,
+  Trophy,
+  History,
+  Sun,
+  Moon,
+  Globe,
+  X,
 } from "lucide-react";
+import { LANGUAGES, TRANSLATIONS, type LangCode } from "../i18n";
 import type {
+  AppLogDto,
   BackupSlotDto,
   ImportSummary,
+  MedalDto,
   SyncConfigDto,
   SyncResultDto,
   TagDto,
@@ -27,10 +36,18 @@ export default function SettingsView({
   tags,
   onImported,
   onLock,
+  darkMode,
+  onToggleDarkMode,
+  lang,
+  onChangeLang,
 }: {
   tags: TagDto[];
   onImported: () => Promise<void>;
   onLock: () => Promise<void>;
+  darkMode: boolean;
+  onToggleDarkMode: () => void;
+  lang: LangCode;
+  onChangeLang: (l: LangCode) => void;
 }) {
   const [importing, setImporting] = useState(false);
   const [summary, setSummary] = useState<ImportSummary | null>(null);
@@ -53,6 +70,20 @@ export default function SettingsView({
   const [syncing, setSyncing] = useState(false);
   const [syncMsg, setSyncMsg] = useState<string | null>(null);
   const [backupSlots, setBackupSlots] = useState<BackupSlotDto[]>([]);
+  const [medals, setMedals] = useState<MedalDto[] | null>(null);
+  const [logs, setLogs] = useState<AppLogDto[] | null>(null);
+
+  const t = TRANSLATIONS[lang];
+
+  const openMedals = async () => {
+    const data = await invoke<MedalDto[]>("get_medals");
+    setMedals(data);
+  };
+
+  const openLogs = async () => {
+    const data = await invoke<AppLogDto[]>("get_app_logs");
+    setLogs(data);
+  };
 
   const loadSyncState = async () => {
     try {
@@ -222,10 +253,70 @@ export default function SettingsView({
   return (
     <div className="space-y-6 max-w-2xl">
       <div>
-        <h2 className="text-2xl font-bold text-white">Definições</h2>
+        <h2 className="text-2xl font-bold text-white">{t.settings}</h2>
         <p className="text-sm text-slate-400">
-          Importação de backup Android, tags e segurança do cofre
+          Sincronização, aparência, medalhas, backup e segurança do cofre
         </p>
+      </div>
+
+      {/* Appearance, Language, Medals & Logs */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-4 flex items-center justify-between">
+          <div className="flex items-center gap-2.5">
+            {darkMode ? (
+              <Moon className="w-4 h-4 text-indigo-400" />
+            ) : (
+              <Sun className="w-4 h-4 text-amber-500" />
+            )}
+            <span className="text-sm font-medium text-white">{t.theme}</span>
+          </div>
+          <button
+            onClick={onToggleDarkMode}
+            className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-medium text-white"
+          >
+            {darkMode ? "Escuro" : "Claro"}
+          </button>
+        </div>
+
+        <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-4 flex items-center justify-between">
+          <div className="flex items-center gap-2.5">
+            <Globe className="w-4 h-4 text-indigo-400" />
+            <span className="text-sm font-medium text-white">{t.language}</span>
+          </div>
+          <select
+            value={lang}
+            onChange={(e) => onChangeLang(e.target.value as LangCode)}
+            className="rounded-xl bg-slate-950 border border-slate-800 px-2.5 py-1.5 text-xs text-white"
+          >
+            {LANGUAGES.map((l) => (
+              <option key={l.code} value={l.code}>
+                {l.label}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        <button
+          onClick={openMedals}
+          className="rounded-2xl border border-slate-800 bg-slate-900/70 hover:border-amber-500/50 p-4 flex items-center gap-3 text-left transition"
+        >
+          <Trophy className="w-5 h-5 text-amber-400" />
+          <div>
+            <div className="text-sm font-semibold text-white">{t.medals}</div>
+            <div className="text-xs text-slate-400">Ver conquistas desbloqueadas</div>
+          </div>
+        </button>
+
+        <button
+          onClick={openLogs}
+          className="rounded-2xl border border-slate-800 bg-slate-900/70 hover:border-indigo-500/50 p-4 flex items-center gap-3 text-left transition"
+        >
+          <History className="w-5 h-5 text-indigo-400" />
+          <div>
+            <div className="text-sm font-semibold text-white">{t.logs}</div>
+            <div className="text-xs text-slate-400">Histórico de ações recentes</div>
+          </div>
+        </button>
       </div>
 
       <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5 space-y-3">
@@ -503,6 +594,81 @@ export default function SettingsView({
           Bloquear Agora
         </button>
       </div>
+
+      {medals && (
+        <div className="fixed inset-0 bg-black/75 flex items-center justify-center p-4 z-50">
+          <div className="max-w-2xl w-full max-h-[85vh] flex flex-col rounded-2xl border border-slate-800 bg-slate-900 shadow-2xl">
+            <div className="p-5 border-b border-slate-800 flex items-center justify-between">
+              <div className="flex items-center gap-2 text-white font-semibold">
+                <Trophy className="w-5 h-5 text-amber-400" />
+                <h3>{t.medals}</h3>
+              </div>
+              <button onClick={() => setMedals(null)} className="text-slate-400 hover:text-white">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <div className="p-5 overflow-y-auto grid grid-cols-1 sm:grid-cols-2 gap-3">
+              {medals.map((m) => (
+                <div
+                  key={m.title}
+                  className={`rounded-xl border p-3.5 flex items-center gap-3 ${
+                    m.unlocked
+                      ? "border-amber-500/40 bg-amber-500/10"
+                      : "border-slate-800 bg-slate-950/50 opacity-50"
+                  }`}
+                >
+                  <span className="text-2xl">{m.icon}</span>
+                  <div>
+                    <div className="text-sm font-semibold text-white">{m.title}</div>
+                    <div className="text-xs text-slate-400">{m.description}</div>
+                    {m.detail && (
+                      <div className="text-[11px] text-amber-300 mt-0.5">{m.detail}</div>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {logs && (
+        <div className="fixed inset-0 bg-black/75 flex items-center justify-center p-4 z-50">
+          <div className="max-w-2xl w-full max-h-[85vh] flex flex-col rounded-2xl border border-slate-800 bg-slate-900 shadow-2xl">
+            <div className="p-5 border-b border-slate-800 flex items-center justify-between">
+              <div className="flex items-center gap-2 text-white font-semibold">
+                <History className="w-5 h-5 text-indigo-400" />
+                <h3>{t.logs}</h3>
+              </div>
+              <button onClick={() => setLogs(null)} className="text-slate-400 hover:text-white">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <div className="p-5 overflow-y-auto space-y-2">
+              {logs.length === 0 ? (
+                <p className="text-xs text-slate-500">Sem logs registados ainda.</p>
+              ) : (
+                logs.map((l) => (
+                  <div
+                    key={l.sync_id}
+                    className="rounded-xl border border-slate-800 bg-slate-950/60 px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs"
+                  >
+                    <div>
+                      <span className="px-1.5 py-0.5 rounded bg-slate-800 text-[10px] font-mono text-indigo-300 mr-2">
+                        {l.type}
+                      </span>
+                      <span className="text-slate-200">{l.message}</span>
+                    </div>
+                    <span className="text-[11px] text-slate-500 shrink-0">
+                      {new Date(l.created_at).toLocaleString("pt-PT")}
+                    </span>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

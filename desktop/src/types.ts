@@ -103,3 +103,18 @@ export interface BackupSlotDto {
   sha256Valid: boolean;
   modifiedAt: string | null;
 }
+
+export interface AppLogDto {
+  sync_id: string;
+  type: string;
+  message: string;
+  created_at: number;
+}
+
+export interface MedalDto {
+  title: string;
+  description: string;
+  icon: string;
+  unlocked: boolean;
+  detail: string | null;
+}

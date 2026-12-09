@@ -77,6 +77,8 @@ pub fn run() {
             commands::resolve_sync_conflicts,
             commands::get_server_backup_status,
             commands::trigger_server_backup,
+            commands::get_app_logs,
+            commands::get_medals,
         ])
         .run(tauri::generate_context!())
         .expect("error while running MyStreaks Desktop");

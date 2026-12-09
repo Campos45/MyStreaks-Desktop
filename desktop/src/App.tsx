@@ -20,6 +20,7 @@ import DiaryView from "./components/DiaryView";
 import ListsView from "./components/ListsView";
 import SettingsView from "./components/SettingsView";
 import ConflictsModal from "./components/ConflictsModal";
+import { TRANSLATIONS, type LangCode } from "./i18n";
 import type { SyncConflictDto, TagDto } from "./types";
 
 type VaultStatus = {
@@ -68,6 +69,24 @@ export default function App() {
   const [conflicts, setConflicts] = useState<SyncConflictDto[]>([]);
   const [showConflicts, setShowConflicts] = useState(false);
   const [syncVersion, setSyncVersion] = useState(0);
+  const [darkMode, setDarkMode] = useState<boolean>(
+    () => localStorage.getItem("mystreaks_theme") !== "light"
+  );
+  const [lang, setLang] = useState<LangCode>(
+    () => (localStorage.getItem("mystreaks_lang") as LangCode) || "pt"
+  );
+
+  useEffect(() => {
+    document.documentElement.classList.toggle("dark", darkMode);
+    localStorage.setItem("mystreaks_theme", darkMode ? "dark" : "light");
+  }, [darkMode]);
+
+  const handleChangeLang = (next: LangCode) => {
+    setLang(next);
+    localStorage.setItem("mystreaks_lang", next);
+  };
+
+  const t = TRANSLATIONS[lang];
 
   const loadTagsAndConflicts = async () => {
     try {
@@ -484,7 +503,7 @@ export default function App() {
             <span className="font-bold text-base tracking-tight">MyStreaks</span>
           </div>
           <nav className="space-y-1">
-            {TABS.map(({ key, label, icon: Icon }) => {
+            {TABS.map(({ key, icon: Icon }) => {
               const active = activeTab === key;
               return (
                 <button
@@ -497,7 +516,7 @@ export default function App() {
                   }`}
                 >
                   <Icon className="w-4 h-4" />
-                  {label}
+                  {t[key]}
                 </button>
               );
             })}
@@ -512,7 +531,7 @@ export default function App() {
             >
               <span className="flex items-center gap-2">
                 <AlertTriangle className="w-4 h-4" />
-                Conflitos
+                {t.conflicts}
               </span>
               <span className="px-1.5 py-0.5 rounded-md bg-amber-500/30 text-[11px]">
                 {conflicts.length}
@@ -524,7 +543,7 @@ export default function App() {
             className="w-full flex items-center gap-2 px-3 py-2 rounded-xl text-xs text-slate-400 hover:text-white hover:bg-slate-800/70 transition"
           >
             <Lock className="w-4 h-4" />
-            Bloquear Cofre
+            {t.lockVault}
           </button>
         </div>
       </aside>
@@ -536,7 +555,15 @@ export default function App() {
         {activeTab === "diary" && <DiaryView key={`d-${syncVersion}`} />}
         {activeTab === "lists" && <ListsView key={`l-${syncVersion}`} tags={tags} />}
         {activeTab === "settings" && (
-          <SettingsView tags={tags} onImported={loadTagsAndConflicts} onLock={handleLock} />
+          <SettingsView
+            tags={tags}
+            onImported={loadTagsAndConflicts}
+            onLock={handleLock}
+            darkMode={darkMode}
+            onToggleDarkMode={() => setDarkMode((d) => !d)}
+            lang={lang}
+            onChangeLang={handleChangeLang}
+          />
         )}
       </main>
 
