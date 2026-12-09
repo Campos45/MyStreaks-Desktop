@@ -1,0 +1,972 @@
+use crate::crypto;
+use crate::db;
+use crate::importer::{self, ImportSummary};
+use chrono::{Datelike, Duration, Local, NaiveDate, TimeZone};
+use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use tauri::{AppHandle, Manager, State};
+use uuid::Uuid;
+
+pub struct AppState {
+    pub db: Mutex<Option<Connection>>,
+    pub app_dir: PathBuf,
+}
+
+#[derive(Serialize)]
+pub struct VaultStatus {
+    pub is_initialized: bool,
+    pub is_unlocked: bool,
+}
+
+#[derive(Serialize)]
+pub struct SetupResponse {
+    pub recovery_key: String,
+}
+
+#[derive(Serialize)]
+pub struct TagDto {
+    pub sync_id: String,
+    pub name: String,
+    pub color: String,
+    #[serde(rename = "type")]
+    pub tag_type: String,
+}
+
+#[derive(Serialize)]
+pub struct StreakDto {
+    pub sync_id: String,
+    pub name: String,
+    #[serde(rename = "type")]
+    pub streak_type: String,
+    pub count: i32,
+    pub is_completed: bool,
+    pub is_archived: bool,
+    pub order_index: i32,
+    pub remind_hour: Option<i32>,
+    pub remind_minute: Option<i32>,
+    pub tag: Option<String>,
+    pub completed_dates: Vec<i64>,
+}
+
+#[derive(Serialize)]
+pub struct SubTaskDto {
+    pub sync_id: String,
+    pub name: String,
+    pub is_completed: bool,
+}
+
+#[derive(Serialize)]
+pub struct TaskDto {
+    pub sync_id: String,
+    pub name: String,
+    pub is_completed: bool,
+    pub completion_date: Option<i64>,
+    pub priority: i32,
+    pub tag: Option<String>,
+    pub notes: Option<String>,
+    pub due_date: Option<i64>,
+    pub end_date: Option<i64>,
+    pub reminder_minutes_before: Option<i32>,
+    pub recurrence_id: Option<String>,
+    pub is_archived: bool,
+    pub completion_note: Option<String>,
+    pub subtasks: Vec<SubTaskDto>,
+}
+
+#[derive(Deserialize)]
+pub struct CreateStreakInput {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub streak_type: String,
+    pub tag: Option<String>,
+    pub remind_hour: Option<i32>,
+    pub remind_minute: Option<i32>,
+}
+
+#[derive(Deserialize)]
+pub struct CreateTaskInput {
+    pub name: String,
+    pub priority: i32,
+    pub tag: Option<String>,
+    pub notes: Option<String>,
+    pub due_date: Option<i64>,
+    pub subtasks: Vec<String>,
+}
+
+#[derive(Deserialize)]
+pub struct CreateWeekActivityInput {
+    pub name: String,
+    pub due_date: i64,
+    pub end_date: Option<i64>,
+    pub notes: Option<String>,
+    pub reminder_minutes_before: Option<i32>,
+    pub recurrence_id: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct DiaryEntryDto {
+    pub sync_id: String,
+    pub date_iso: String,
+    pub content: String,
+    pub mood: Option<String>,
+    pub updated_at: i64,
+}
+
+#[derive(Serialize)]
+pub struct ListDto {
+    pub sync_id: String,
+    pub name: String,
+    pub content: String,
+    pub tag: Option<String>,
+    pub background_color: Option<String>,
+    pub is_pinned: bool,
+    pub order_index: i32,
+    pub is_archived: bool,
+    pub updated_at: i64,
+}
+
+#[derive(Deserialize)]
+pub struct UpsertListInput {
+    pub sync_id: Option<String>,
+    pub name: String,
+    pub content: String,
+    pub tag: Option<String>,
+    pub background_color: Option<String>,
+    pub is_pinned: bool,
+    pub is_archived: bool,
+}
+
+fn vault_config_path(app_dir: &Path) -> PathBuf {
+    app_dir.join("vault.json")
+}
+
+fn db_file_path(app_dir: &Path) -> PathBuf {
+    app_dir.join("mystreaks.db")
+}
+
+fn period_start(date: NaiveDate, streak_type: &str) -> NaiveDate {
+    match streak_type {
+        "S" => {
+            let days_from_mon = date.weekday().num_days_from_monday() as i64;
+            date - Duration::days(days_from_mon)
+        }
+        "M" => NaiveDate::from_ymd_opt(date.year(), date.month(), 1).unwrap_or(date),
+        _ => date,
+    }
+}
+
+fn prev_period(date: NaiveDate, streak_type: &str) -> NaiveDate {
+    match streak_type {
+        "S" => date - Duration::weeks(1),
+        "M" => {
+            if date.month() == 1 {
+                NaiveDate::from_ymd_opt(date.year() - 1, 12, 1).unwrap_or(date)
+            } else {
+                NaiveDate::from_ymd_opt(date.year(), date.month() - 1, 1).unwrap_or(date)
+            }
+        }
+        _ => date - Duration::days(1),
+    }
+}
+
+fn compute_streak_metrics(completed_dates: &[i64], streak_type: &str) -> (i32, bool) {
+    if completed_dates.is_empty() {
+        return (0, false);
+    }
+
+    let today = Local::now().date_naive();
+    let today_period = period_start(today, streak_type);
+
+    let periods: HashSet<NaiveDate> = completed_dates
+        .iter()
+        .filter_map(|ms| Local.timestamp_millis_opt(*ms).single())
+        .map(|dt| period_start(dt.date_naive(), streak_type))
+        .collect();
+
+    let is_completed_today = periods.contains(&today_period);
+    let mut cursor = if is_completed_today {
+        today_period
+    } else {
+        let prev = prev_period(today_period, streak_type);
+        if periods.contains(&prev) {
+            prev
+        } else {
+            return (0, false);
+        }
+    };
+
+    let mut count = 0;
+    while periods.contains(&cursor) {
+        count += 1;
+        cursor = prev_period(cursor, streak_type);
+    }
+
+    (count, is_completed_today)
+}
+
+#[tauri::command]
+pub fn get_vault_status(state: State<'_, AppState>) -> Result<VaultStatus, String> {
+    let cfg_path = vault_config_path(&state.app_dir);
+    let is_initialized = cfg_path.exists();
+
+    let mut db_guard = state.db.lock().map_err(|e| e.to_string())?;
+    if db_guard.is_none() && is_initialized {
+        if let Some(dek) = crypto::load_dek_from_keyring() {
+            if let Ok(conn) = db::open_encrypted_db(&db_file_path(&state.app_dir), &dek) {
+                *db_guard = Some(conn);
+            }
+        }
+    }
+
+    Ok(VaultStatus {
+        is_initialized,
+        is_unlocked: db_guard.is_some(),
+    })
+}
+
+#[tauri::command]
+pub fn setup_vault(state: State<'_, AppState>, password: String) -> Result<SetupResponse, String> {
+    if password.len() < 8 {
+        return Err("A Master Password deve ter pelo menos 8 caracteres.".into());
+    }
+    let cfg_path = vault_config_path(&state.app_dir);
+    if cfg_path.exists() {
+        return Err("O cofre já foi inicializado.".into());
+    }
+
+    let (dek, recovery_key) = crypto::create_vault(&cfg_path, &password)?;
+    let conn = db::open_encrypted_db(&db_file_path(&state.app_dir), &dek)?;
+
+    let mut db_guard = state.db.lock().map_err(|e| e.to_string())?;
+    *db_guard = Some(conn);
+
+    Ok(SetupResponse { recovery_key })
+}
+
+#[tauri::command]
+pub fn unlock_vault(state: State<'_, AppState>, password: String) -> Result<(), String> {
+    let cfg_path = vault_config_path(&state.app_dir);
+    let dek = crypto::unlock_with_password(&cfg_path, &password)?;
+    let conn = db::open_encrypted_db(&db_file_path(&state.app_dir), &dek)?;
+
+    let mut db_guard = state.db.lock().map_err(|e| e.to_string())?;
+    *db_guard = Some(conn);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn lock_vault(state: State<'_, AppState>) -> Result<(), String> {
+    let mut db_guard = state.db.lock().map_err(|e| e.to_string())?;
+    *db_guard = None;
+    crypto::clear_dek_from_keyring();
+    Ok(())
+}
+
+#[tauri::command]
+pub fn change_master_password(
+    state: State<'_, AppState>,
+    current_password: String,
+    new_password: String,
+) -> Result<(), String> {
+    let cfg_path = vault_config_path(&state.app_dir);
+    crypto::change_master_password(&cfg_path, &current_password, &new_password)
+}
+
+#[tauri::command]
+pub fn import_android_backup(
+    state: State<'_, AppState>,
+    file_path: String,
+) -> Result<ImportSummary, String> {
+    let mut db_guard = state.db.lock().map_err(|e| e.to_string())?;
+    let conn = db_guard.as_mut().ok_or("Cofre bloqueado.")?;
+    importer::import_backup_file(conn, Path::new(&file_path))
+}
+
+#[tauri::command]
+pub fn export_android_backup(
+    state: State<'_, AppState>,
+    file_path: String,
+) -> Result<(), String> {
+    let db_guard = state.db.lock().map_err(|e| e.to_string())?;
+    let conn = db_guard.as_ref().ok_or("Cofre bloqueado.")?;
+    importer::export_backup_file(conn, Path::new(&file_path))
+}
+
+#[tauri::command]
+pub fn get_tags(state: State<'_, AppState>) -> Result<Vec<TagDto>, String> {
+    let db_guard = state.db.lock().map_err(|e| e.to_string())?;
+    let conn = db_guard.as_ref().ok_or("Cofre bloqueado.")?;
+
+    let mut stmt = conn
+        .prepare("SELECT sync_id, name, color, type FROM tags WHERE deleted_at IS NULL ORDER BY name ASC")
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok(TagDto {
+                sync_id: row.get(0)?,
+                name: row.get(1)?,
+                color: row.get(2)?,
+                tag_type: row.get(3)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+
+    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn get_streaks(state: State<'_, AppState>, include_archived: bool) -> Result<Vec<StreakDto>, String> {
+    let db_guard = state.db.lock().map_err(|e| e.to_string())?;
+    let conn = db_guard.as_ref().ok_or("Cofre bloqueado.")?;
+
+    let sql = if include_archived {
+        "SELECT sync_id, name, type, is_archived, order_index, remind_hour, remind_minute, tag, completed_dates_json
+         FROM streaks WHERE deleted_at IS NULL ORDER BY is_archived ASC, order_index ASC, id DESC"
+    } else {
+        "SELECT sync_id, name, type, is_archived, order_index, remind_hour, remind_minute, tag, completed_dates_json
+         FROM streaks WHERE deleted_at IS NULL AND is_archived = 0 ORDER BY order_index ASC, id DESC"
+    };
+
+    let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |row| {
+            let streak_type: String = row.get(2)?;
+            let completed_json: String = row.get(8)?;
+            let completed_dates: Vec<i64> =
+                serde_json::from_str(&completed_json).unwrap_or_default();
+            let (count, is_completed) = compute_streak_metrics(&completed_dates, &streak_type);
+
+            Ok(StreakDto {
+                sync_id: row.get(0)?,
+                name: row.get(1)?,
+                streak_type,
+                count,
+                is_completed,
+                is_archived: row.get::<_, i32>(3)? != 0,
+                order_index: row.get(4)?,
+                remind_hour: row.get(5)?,
+                remind_minute: row.get(6)?,
+                tag: row.get(7)?,
+                completed_dates,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+
+    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn create_streak(state: State<'_, AppState>, input: CreateStreakInput) -> Result<String, String> {
+    let name = input.name.trim();
+    if name.is_empty() {
+        return Err("O nome da streak não pode estar vazio.".into());
+    }
+    let db_guard = state.db.lock().map_err(|e| e.to_string())?;
+    let conn = db_guard.as_ref().ok_or("Cofre bloqueado.")?;
+    let sync_id = Uuid::new_v4().to_string();
+    let now = chrono::Utc::now().timestamp_millis();
+
+    conn.execute(
+        "INSERT INTO streaks (sync_id, name, type, tag, remind_hour, remind_minute, updated_at, is_dirty)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1)",
+        params![
+            sync_id,
+            name,
+            input.streak_type,
+            input.tag.filter(|t| !t.trim().is_empty()),
+            input.remind_hour,
+            input.remind_minute,
+            now
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+
+    Ok(sync_id)
+}
+
+#[tauri::command]
+pub fn toggle_streak_today(state: State<'_, AppState>, sync_id: String) -> Result<(), String> {
+    let db_guard = state.db.lock().map_err(|e| e.to_string())?;
+    let conn = db_guard.as_ref().ok_or("Cofre bloqueado.")?;
+
+    let (streak_type, completed_json): (String, String) = conn
+        .query_row(
+            "SELECT type, completed_dates_json FROM streaks WHERE sync_id = ?1 AND deleted_at IS NULL",
+            params![sync_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(|e| e.to_string())?;
+
+    let mut completed_dates: Vec<i64> =
+        serde_json::from_str(&completed_json).unwrap_or_default();
+    let today = Local::now().date_naive();
+    let today_period = period_start(today, &streak_type);
+
+    let had_today = completed_dates.iter().any(|ms| {
+        Local
+            .timestamp_millis_opt(*ms)
+            .single()
+            .map(|dt| period_start(dt.date_naive(), &streak_type) == today_period)
+            .unwrap_or(false)
+    });
+
+    if had_today {
+        completed_dates.retain(|ms| {
+            Local
+                .timestamp_millis_opt(*ms)
+                .single()
+                .map(|dt| period_start(dt.date_naive(), &streak_type) != today_period)
+                .unwrap_or(true)
+        });
+    } else {
+        completed_dates.push(chrono::Utc::now().timestamp_millis());
+    }
+
+    let updated_json = serde_json::to_string(&completed_dates).map_err(|e| e.to_string())?;
+    let now = chrono::Utc::now().timestamp_millis();
+
+    conn.execute(
+        "UPDATE streaks SET completed_dates_json = ?1, updated_at = ?2, is_dirty = 1 WHERE sync_id = ?3",
+        params![updated_json, now, sync_id],
+    )
+    .map_err(|e| e.to_string())?;
+
+    Ok(())
+}
+
+#[tauri::command]
+pub fn archive_streak(state: State<'_, AppState>, sync_id: String, archived: bool) -> Result<(), String> {
+    let db_guard = state.db.lock().map_err(|e| e.to_string())?;
+    let conn = db_guard.as_ref().ok_or("Cofre bloqueado.")?;
+    let now = chrono::Utc::now().timestamp_millis();
+    conn.execute(
+        "UPDATE streaks SET is_archived = ?1, updated_at = ?2, is_dirty = 1 WHERE sync_id = ?3",
+        params![archived as i32, now, sync_id],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn delete_streak(state: State<'_, AppState>, sync_id: String) -> Result<(), String> {
+    let db_guard = state.db.lock().map_err(|e| e.to_string())?;
+    let conn = db_guard.as_ref().ok_or("Cofre bloqueado.")?;
+    let now = chrono::Utc::now().timestamp_millis();
+    conn.execute(
+        "UPDATE streaks SET deleted_at = ?1, updated_at = ?1, is_dirty = 1 WHERE sync_id = ?2",
+        params![now, sync_id],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn get_tasks(state: State<'_, AppState>, include_archived: bool) -> Result<Vec<TaskDto>, String> {
+    let db_guard = state.db.lock().map_err(|e| e.to_string())?;
+    let conn = db_guard.as_ref().ok_or("Cofre bloqueado.")?;
+
+    let sql = if include_archived {
+        "SELECT sync_id, name, is_completed, completion_date, priority, tag, notes, due_date, end_date, reminder_minutes_before, recurrence_id, is_archived, completion_note
+         FROM tasks WHERE deleted_at IS NULL AND recurrence_id IS NULL
+         ORDER BY is_archived ASC, is_completed ASC, priority ASC, order_index ASC, id DESC"
+    } else {
+        "SELECT sync_id, name, is_completed, completion_date, priority, tag, notes, due_date, end_date, reminder_minutes_before, recurrence_id, is_archived, completion_note
+         FROM tasks WHERE deleted_at IS NULL AND is_archived = 0 AND recurrence_id IS NULL
+         ORDER BY is_completed ASC, priority ASC, order_index ASC, id DESC"
+    };
+
+    let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+    let mut tasks = stmt
+        .query_map([], |row| {
+            Ok(TaskDto {
+                sync_id: row.get(0)?,
+                name: row.get(1)?,
+                is_completed: row.get::<_, i32>(2)? != 0,
+                completion_date: row.get(3)?,
+                priority: row.get(4)?,
+                tag: row.get(5)?,
+                notes: row.get(6)?,
+                due_date: row.get(7)?,
+                end_date: row.get(8)?,
+                reminder_minutes_before: row.get(9)?,
+                recurrence_id: row.get(10)?,
+                is_archived: row.get::<_, i32>(11)? != 0,
+                completion_note: row.get(12)?,
+                subtasks: Vec::new(),
+            })
+        })
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+
+    let mut sub_stmt = conn
+        .prepare(
+            "SELECT sync_id, name, is_completed FROM subtasks
+             WHERE task_sync_id = ?1 AND deleted_at IS NULL ORDER BY order_index ASC",
+        )
+        .map_err(|e| e.to_string())?;
+
+    for task in &mut tasks {
+        let subs = sub_stmt
+            .query_map(params![task.sync_id], |row| {
+                Ok(SubTaskDto {
+                    sync_id: row.get(0)?,
+                    name: row.get(1)?,
+                    is_completed: row.get::<_, i32>(2)? != 0,
+                })
+            })
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        task.subtasks = subs;
+    }
+
+    Ok(tasks)
+}
+
+#[tauri::command]
+pub fn create_task(state: State<'_, AppState>, input: CreateTaskInput) -> Result<String, String> {
+    let name = input.name.trim();
+    if name.is_empty() {
+        return Err("O nome da tarefa não pode estar vazio.".into());
+    }
+    let mut db_guard = state.db.lock().map_err(|e| e.to_string())?;
+    let conn = db_guard.as_mut().ok_or("Cofre bloqueado.")?;
+    let task_sync_id = Uuid::new_v4().to_string();
+    let now = chrono::Utc::now().timestamp_millis();
+
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    tx.execute(
+        "INSERT INTO tasks (sync_id, name, priority, tag, notes, due_date, updated_at, is_dirty)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1)",
+        params![
+            task_sync_id,
+            name,
+            input.priority.clamp(1, 3),
+            input.tag.filter(|t| !t.trim().is_empty()),
+            input.notes.filter(|n| !n.trim().is_empty()),
+            input.due_date,
+            now
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+
+    for (idx, sub_name) in input.subtasks.into_iter().enumerate() {
+        let trimmed = sub_name.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        tx.execute(
+            "INSERT INTO subtasks (sync_id, task_sync_id, name, order_index, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![Uuid::new_v4().to_string(), task_sync_id, trimmed, idx as i32, now],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(task_sync_id)
+}
+
+#[tauri::command]
+pub fn toggle_task(
+    state: State<'_, AppState>,
+    sync_id: String,
+    is_completed: bool,
+    completion_note: Option<String>,
+) -> Result<(), String> {
+    let db_guard = state.db.lock().map_err(|e| e.to_string())?;
+    let conn = db_guard.as_ref().ok_or("Cofre bloqueado.")?;
+    let now = chrono::Utc::now().timestamp_millis();
+    let completion_date = if is_completed { Some(now) } else { None };
+    let note = if is_completed {
+        completion_note.filter(|n| !n.trim().is_empty())
+    } else {
+        None
+    };
+
+    conn.execute(
+        "UPDATE tasks SET is_completed = ?1, completion_date = ?2, completion_note = ?3, updated_at = ?4, is_dirty = 1
+         WHERE sync_id = ?5",
+        params![is_completed as i32, completion_date, note, now, sync_id],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn toggle_subtask(
+    state: State<'_, AppState>,
+    sync_id: String,
+    is_completed: bool,
+) -> Result<(), String> {
+    let db_guard = state.db.lock().map_err(|e| e.to_string())?;
+    let conn = db_guard.as_ref().ok_or("Cofre bloqueado.")?;
+    let now = chrono::Utc::now().timestamp_millis();
+
+    conn.execute(
+        "UPDATE subtasks SET is_completed = ?1, updated_at = ?2 WHERE sync_id = ?3",
+        params![is_completed as i32, now, sync_id],
+    )
+    .map_err(|e| e.to_string())?;
+    conn.execute(
+        "UPDATE tasks SET updated_at = ?1, is_dirty = 1
+         WHERE sync_id = (SELECT task_sync_id FROM subtasks WHERE sync_id = ?2)",
+        params![now, sync_id],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn archive_task(state: State<'_, AppState>, sync_id: String, archived: bool) -> Result<(), String> {
+    let db_guard = state.db.lock().map_err(|e| e.to_string())?;
+    let conn = db_guard.as_ref().ok_or("Cofre bloqueado.")?;
+    let now = chrono::Utc::now().timestamp_millis();
+    conn.execute(
+        "UPDATE tasks SET is_archived = ?1, updated_at = ?2, is_dirty = 1 WHERE sync_id = ?3",
+        params![archived as i32, now, sync_id],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn delete_task(state: State<'_, AppState>, sync_id: String) -> Result<(), String> {
+    let db_guard = state.db.lock().map_err(|e| e.to_string())?;
+    let conn = db_guard.as_ref().ok_or("Cofre bloqueado.")?;
+    let now = chrono::Utc::now().timestamp_millis();
+    conn.execute(
+        "UPDATE tasks SET deleted_at = ?1, updated_at = ?1, is_dirty = 1 WHERE sync_id = ?2",
+        params![now, sync_id],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn get_tasks_in_range(
+    state: State<'_, AppState>,
+    start_ms: i64,
+    end_ms: i64,
+) -> Result<Vec<TaskDto>, String> {
+    let db_guard = state.db.lock().map_err(|e| e.to_string())?;
+    let conn = db_guard.as_ref().ok_or("Cofre bloqueado.")?;
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT sync_id, name, is_completed, completion_date, priority, tag, notes, due_date, end_date, reminder_minutes_before, recurrence_id, is_archived, completion_note
+             FROM tasks
+             WHERE deleted_at IS NULL AND is_archived = 0 AND due_date IS NOT NULL
+               AND due_date >= ?1 AND due_date <= ?2
+             ORDER BY due_date ASC, priority ASC",
+        )
+        .map_err(|e| e.to_string())?;
+
+    let tasks = stmt
+        .query_map(params![start_ms, end_ms], |row| {
+            Ok(TaskDto {
+                sync_id: row.get(0)?,
+                name: row.get(1)?,
+                is_completed: row.get::<_, i32>(2)? != 0,
+                completion_date: row.get(3)?,
+                priority: row.get(4)?,
+                tag: row.get(5)?,
+                notes: row.get(6)?,
+                due_date: row.get(7)?,
+                end_date: row.get(8)?,
+                reminder_minutes_before: row.get(9)?,
+                recurrence_id: row.get(10)?,
+                is_archived: row.get::<_, i32>(11)? != 0,
+                completion_note: row.get(12)?,
+                subtasks: Vec::new(),
+            })
+        })
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+
+    Ok(tasks)
+}
+
+#[tauri::command]
+pub fn create_week_activities(
+    state: State<'_, AppState>,
+    items: Vec<CreateWeekActivityInput>,
+) -> Result<(), String> {
+    let mut db_guard = state.db.lock().map_err(|e| e.to_string())?;
+    let conn = db_guard.as_mut().ok_or("Cofre bloqueado.")?;
+    let now = chrono::Utc::now().timestamp_millis();
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+
+    for item in items {
+        let name = item.name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        tx.execute(
+            "INSERT INTO tasks (sync_id, name, priority, notes, due_date, end_date, reminder_minutes_before, recurrence_id, updated_at, is_dirty)
+             VALUES (?1, ?2, 3, ?3, ?4, ?5, ?6, ?7, ?8, 1)",
+            params![
+                Uuid::new_v4().to_string(),
+                name,
+                item.notes.filter(|n| !n.trim().is_empty()),
+                item.due_date,
+                item.end_date,
+                item.reminder_minutes_before,
+                item.recurrence_id,
+                now
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn delete_week_series(
+    state: State<'_, AppState>,
+    recurrence_id: String,
+) -> Result<(), String> {
+    let db_guard = state.db.lock().map_err(|e| e.to_string())?;
+    let conn = db_guard.as_ref().ok_or("Cofre bloqueado.")?;
+    let now = chrono::Utc::now().timestamp_millis();
+    conn.execute(
+        "UPDATE tasks SET deleted_at = ?1, updated_at = ?1, is_dirty = 1 WHERE recurrence_id = ?2",
+        params![now, recurrence_id],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn get_diary_entry(
+    state: State<'_, AppState>,
+    date_iso: String,
+) -> Result<Option<DiaryEntryDto>, String> {
+    let db_guard = state.db.lock().map_err(|e| e.to_string())?;
+    let conn = db_guard.as_ref().ok_or("Cofre bloqueado.")?;
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT sync_id, date_iso, content, mood, updated_at
+             FROM diary_entries WHERE date_iso = ?1 AND deleted_at IS NULL",
+        )
+        .map_err(|e| e.to_string())?;
+
+    let mut rows = stmt
+        .query_map(params![date_iso], |row| {
+            Ok(DiaryEntryDto {
+                sync_id: row.get(0)?,
+                date_iso: row.get(1)?,
+                content: row.get(2)?,
+                mood: row.get(3)?,
+                updated_at: row.get(4)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+
+    match rows.next() {
+        Some(res) => res.map(Some).map_err(|e| e.to_string()),
+        None => Ok(None),
+    }
+}
+
+#[tauri::command]
+pub fn upsert_diary_entry(
+    state: State<'_, AppState>,
+    date_iso: String,
+    content: String,
+    mood: Option<String>,
+) -> Result<(), String> {
+    let db_guard = state.db.lock().map_err(|e| e.to_string())?;
+    let conn = db_guard.as_ref().ok_or("Cofre bloqueado.")?;
+    let now = chrono::Utc::now().timestamp_millis();
+    let sync_id = crypto::deterministic_sync_id("diary", &date_iso);
+
+    conn.execute(
+        "INSERT INTO diary_entries (sync_id, date_iso, content, mood, updated_at, is_dirty)
+         VALUES (?1, ?2, ?3, ?4, ?5, 1)
+         ON CONFLICT(date_iso) DO UPDATE SET
+            content = excluded.content,
+            mood = excluded.mood,
+            updated_at = excluded.updated_at,
+            deleted_at = NULL,
+            is_dirty = 1",
+        params![sync_id, date_iso, content, mood, now],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn get_diary_month_dates(
+    state: State<'_, AppState>,
+    year_month: String,
+) -> Result<Vec<String>, String> {
+    let db_guard = state.db.lock().map_err(|e| e.to_string())?;
+    let conn = db_guard.as_ref().ok_or("Cofre bloqueado.")?;
+    let prefix = format!("{year_month}-%");
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT date_iso FROM diary_entries
+             WHERE deleted_at IS NULL AND date_iso LIKE ?1 AND TRIM(content) != ''",
+        )
+        .map_err(|e| e.to_string())?;
+
+    let dates = stmt
+        .query_map(params![prefix], |row| row.get::<_, String>(0))
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+
+    Ok(dates)
+}
+
+#[tauri::command]
+pub fn get_lists(
+    state: State<'_, AppState>,
+    include_archived: bool,
+) -> Result<Vec<ListDto>, String> {
+    let db_guard = state.db.lock().map_err(|e| e.to_string())?;
+    let conn = db_guard.as_ref().ok_or("Cofre bloqueado.")?;
+
+    let sql = if include_archived {
+        "SELECT sync_id, name, content, tag, background_color, is_pinned, order_index, is_archived, updated_at
+         FROM lists WHERE deleted_at IS NULL
+         ORDER BY is_archived ASC, is_pinned DESC, order_index ASC, updated_at DESC"
+    } else {
+        "SELECT sync_id, name, content, tag, background_color, is_pinned, order_index, is_archived, updated_at
+         FROM lists WHERE deleted_at IS NULL AND is_archived = 0
+         ORDER BY is_pinned DESC, order_index ASC, updated_at DESC"
+    };
+
+    let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+    let lists = stmt
+        .query_map([], |row| {
+            Ok(ListDto {
+                sync_id: row.get(0)?,
+                name: row.get(1)?,
+                content: row.get(2)?,
+                tag: row.get(3)?,
+                background_color: row.get(4)?,
+                is_pinned: row.get::<_, i32>(5)? != 0,
+                order_index: row.get(6)?,
+                is_archived: row.get::<_, i32>(7)? != 0,
+                updated_at: row.get(8)?,
+            })
+        })
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+
+    Ok(lists)
+}
+
+#[tauri::command]
+pub fn upsert_list(
+    state: State<'_, AppState>,
+    input: UpsertListInput,
+) -> Result<String, String> {
+    let db_guard = state.db.lock().map_err(|e| e.to_string())?;
+    let conn = db_guard.as_ref().ok_or("Cofre bloqueado.")?;
+    let now = chrono::Utc::now().timestamp_millis();
+    let title = if input.name.trim().is_empty() {
+        "Sem título".to_string()
+    } else {
+        input.name.trim().to_string()
+    };
+
+    let sync_id = input.sync_id.unwrap_or_else(|| Uuid::new_v4().to_string());
+    conn.execute(
+        "INSERT INTO lists (sync_id, name, content, tag, background_color, is_pinned, is_archived, updated_at, is_dirty)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1)
+         ON CONFLICT(sync_id) DO UPDATE SET
+            name = excluded.name,
+            content = excluded.content,
+            tag = excluded.tag,
+            background_color = excluded.background_color,
+            is_pinned = excluded.is_pinned,
+            is_archived = excluded.is_archived,
+            updated_at = excluded.updated_at,
+            deleted_at = NULL,
+            is_dirty = 1",
+        params![
+            sync_id,
+            title,
+            input.content,
+            input.tag.filter(|t| !t.trim().is_empty()),
+            input.background_color,
+            input.is_pinned as i32,
+            input.is_archived as i32,
+            now
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+
+    Ok(sync_id)
+}
+
+#[tauri::command]
+pub fn delete_list(state: State<'_, AppState>, sync_id: String) -> Result<(), String> {
+    let db_guard = state.db.lock().map_err(|e| e.to_string())?;
+    let conn = db_guard.as_ref().ok_or("Cofre bloqueado.")?;
+    let now = chrono::Utc::now().timestamp_millis();
+    conn.execute(
+        "UPDATE lists SET deleted_at = ?1, updated_at = ?1, is_dirty = 1 WHERE sync_id = ?2",
+        params![now, sync_id],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn init_app_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    app.path()
+        .app_data_dir()
+        .map_err(|e| format!("Failed to resolve app_data_dir: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streak_metrics_daily_consecutive_and_broken() {
+        let now = Local::now();
+        let today_ms = now.timestamp_millis();
+        let yesterday_ms = (now - Duration::days(1)).timestamp_millis();
+        let two_days_ago_ms = (now - Duration::days(2)).timestamp_millis();
+        let four_days_ago_ms = (now - Duration::days(4)).timestamp_millis();
+
+        // Today + yesterday + 2 days ago => 3, completed today
+        let (cnt, done) = compute_streak_metrics(&[today_ms, yesterday_ms, two_days_ago_ms], "D");
+        assert_eq!(cnt, 3);
+        assert!(done);
+
+        // Yesterday + 2 days ago (not today yet) => 2, not completed today
+        let (cnt2, done2) = compute_streak_metrics(&[yesterday_ms, two_days_ago_ms], "D");
+        assert_eq!(cnt2, 2);
+        assert!(!done2);
+
+        // 4 days ago only => broken (0)
+        let (cnt3, done3) = compute_streak_metrics(&[four_days_ago_ms], "D");
+        assert_eq!(cnt3, 0);
+        assert!(!done3);
+    }
+
+    #[test]
+    fn streak_metrics_weekly_deduplicates_same_week() {
+        let now = Local::now();
+        let this_week = now.timestamp_millis();
+        let last_week = (now - Duration::weeks(1)).timestamp_millis();
+        let (cnt, done) = compute_streak_metrics(&[this_week, this_week, last_week], "S");
+        assert_eq!(cnt, 2);
+        assert!(done);
+    }
+}

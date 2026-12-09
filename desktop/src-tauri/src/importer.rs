@@ -1,0 +1,639 @@
+use crate::crypto::deterministic_sync_id;
+use chrono::{Local, TimeZone};
+use rusqlite::{params, Connection};
+use serde::{Deserialize, Deserializer, Serialize};
+use std::fs;
+use std::path::Path;
+
+fn de_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    let opt = Option::deserialize(deserializer)?;
+    Ok(opt.unwrap_or_default())
+}
+
+#[derive(Debug, Serialize, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AndroidBackup {
+    pub tags: Option<Vec<AndroidTag>>,
+    pub tasks: Option<Vec<AndroidTask>>,
+    pub streaks: Option<Vec<AndroidStreak>>,
+    pub lists: Option<Vec<AndroidList>>,
+    pub diary_entries: Option<Vec<AndroidDiaryEntry>>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AndroidTag {
+    #[serde(deserialize_with = "de_null_default")]
+    pub name: String,
+    #[serde(deserialize_with = "de_null_default")]
+    pub color: String,
+    #[serde(rename = "type")]
+    pub tag_type: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AndroidSubTask {
+    #[serde(deserialize_with = "de_null_default")]
+    pub name: String,
+    #[serde(deserialize_with = "de_null_default")]
+    pub is_completed: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AndroidTask {
+    #[serde(deserialize_with = "de_null_default")]
+    pub name: String,
+    #[serde(deserialize_with = "de_null_default")]
+    pub is_completed: bool,
+    pub completion_date: Option<i64>,
+    #[serde(deserialize_with = "de_null_default")]
+    pub sub_tasks: Vec<AndroidSubTask>,
+    #[serde(deserialize_with = "de_null_default")]
+    pub priority: i32,
+    pub tag: Option<String>,
+    #[serde(deserialize_with = "de_null_default")]
+    pub order_index: i32,
+    pub notes: Option<String>,
+    pub due_date: Option<i64>,
+    pub end_date: Option<i64>,
+    pub reminder_minutes_before: Option<i32>,
+    pub recurrence_id: Option<String>,
+    #[serde(deserialize_with = "de_null_default")]
+    pub is_archived: bool,
+    pub completion_note: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AndroidStreakRecord {
+    #[serde(deserialize_with = "de_null_default")]
+    pub count: i32,
+    #[serde(deserialize_with = "de_null_default")]
+    pub start_date: i64,
+    #[serde(deserialize_with = "de_null_default")]
+    pub end_date: i64,
+}
+
+#[derive(Debug, Serialize, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AndroidStreak {
+    #[serde(deserialize_with = "de_null_default")]
+    pub name: String,
+    #[serde(rename = "type", deserialize_with = "de_null_default")]
+    pub streak_type: String,
+    #[serde(deserialize_with = "de_null_default")]
+    pub is_archived: bool,
+    #[serde(deserialize_with = "de_null_default")]
+    pub order_index: i32,
+    pub remind_hour: Option<i32>,
+    pub remind_minute: Option<i32>,
+    pub tag: Option<String>,
+    #[serde(deserialize_with = "de_null_default")]
+    pub completed_dates: Vec<i64>,
+    #[serde(deserialize_with = "de_null_default")]
+    pub notify_days: Vec<i32>,
+    #[serde(deserialize_with = "de_null_default")]
+    pub history: Vec<AndroidStreakRecord>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AndroidList {
+    #[serde(deserialize_with = "de_null_default")]
+    pub name: String,
+    #[serde(deserialize_with = "de_null_default")]
+    pub content: String,
+    pub tag: Option<String>,
+    pub background_color: Option<String>,
+    #[serde(deserialize_with = "de_null_default")]
+    pub is_pinned: bool,
+    #[serde(deserialize_with = "de_null_default")]
+    pub order_index: i32,
+    #[serde(deserialize_with = "de_null_default")]
+    pub is_archived: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AndroidDiaryEntry {
+    #[serde(deserialize_with = "de_null_default")]
+    pub date_millis: i64,
+    #[serde(deserialize_with = "de_null_default")]
+    pub content: String,
+    pub updated_at: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ImportSummary {
+    pub tags: usize,
+    pub streaks: usize,
+    pub tasks: usize,
+    pub lists: usize,
+    pub diary_entries: usize,
+}
+
+fn millis_to_iso_date(millis: i64) -> String {
+    match Local.timestamp_millis_opt(millis).single() {
+        Some(dt) => dt.format("%Y-%m-%d").to_string(),
+        None => "1970-01-01".to_string(),
+    }
+}
+
+pub fn import_backup_file(conn: &mut Connection, path: &Path) -> Result<ImportSummary, String> {
+    let raw = fs::read_to_string(path).map_err(|e| format!("Erro ao ler ficheiro JSON: {e}"))?;
+    let backup: AndroidBackup =
+        serde_json::from_str(&raw).map_err(|e| format!("JSON inválido: {e}"))?;
+
+    let now = chrono::Utc::now().timestamp_millis();
+    let tx = conn
+        .transaction()
+        .map_err(|e| format!("Erro ao iniciar transação: {e}"))?;
+
+    let mut summary = ImportSummary {
+        tags: 0,
+        streaks: 0,
+        tasks: 0,
+        lists: 0,
+        diary_entries: 0,
+    };
+
+    if let Some(tags) = backup.tags {
+        for tag in tags {
+            if tag.name.trim().is_empty() {
+                continue;
+            }
+            let color = if tag.color.trim().is_empty() {
+                "#757575"
+            } else {
+                tag.color.trim()
+            };
+            let types: Vec<&str> = match tag.tag_type.as_deref() {
+                Some(t) if !t.trim().is_empty() => vec![t],
+                _ => vec!["S", "T", "L"],
+            };
+            for t in types {
+                let sync_id = deterministic_sync_id("tag", &format!("{}:{}", t, tag.name));
+                tx.execute(
+                    "INSERT INTO tags (sync_id, name, color, type, updated_at, is_dirty)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 1)
+                     ON CONFLICT(sync_id) DO UPDATE SET
+                        color = excluded.color,
+                        updated_at = excluded.updated_at,
+                        deleted_at = NULL,
+                        is_dirty = 1",
+                    params![sync_id, tag.name.trim(), color, t, now],
+                )
+                .map_err(|e| format!("Erro ao importar tag: {e}"))?;
+                summary.tags += 1;
+            }
+        }
+    }
+
+    if let Some(streaks) = backup.streaks {
+        for s in streaks {
+            if s.name.trim().is_empty() {
+                continue;
+            }
+            let stype = if s.streak_type.is_empty() { "D" } else { &s.streak_type };
+            let sync_id = deterministic_sync_id("streak", &format!("{}:{}", stype, s.name));
+            let completed_json = serde_json::to_string(&s.completed_dates).unwrap_or("[]".into());
+            let notify_json = serde_json::to_string(&s.notify_days).unwrap_or("[]".into());
+            let history_json = serde_json::to_string(&s.history).unwrap_or("[]".into());
+
+            tx.execute(
+                "INSERT INTO streaks (
+                    sync_id, name, type, is_archived, order_index,
+                    remind_hour, remind_minute, tag,
+                    completed_dates_json, notify_days_json, history_json,
+                    updated_at, is_dirty
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 1)
+                 ON CONFLICT(sync_id) DO UPDATE SET
+                    is_archived = excluded.is_archived,
+                    order_index = excluded.order_index,
+                    remind_hour = excluded.remind_hour,
+                    remind_minute = excluded.remind_minute,
+                    tag = excluded.tag,
+                    completed_dates_json = excluded.completed_dates_json,
+                    notify_days_json = excluded.notify_days_json,
+                    history_json = excluded.history_json,
+                    updated_at = excluded.updated_at,
+                    deleted_at = NULL,
+                    is_dirty = 1",
+                params![
+                    sync_id,
+                    s.name.trim(),
+                    stype,
+                    s.is_archived as i32,
+                    s.order_index,
+                    s.remind_hour,
+                    s.remind_minute,
+                    s.tag,
+                    completed_json,
+                    notify_json,
+                    history_json,
+                    now
+                ],
+            )
+            .map_err(|e| format!("Erro ao importar streak: {e}"))?;
+            summary.streaks += 1;
+        }
+    }
+
+    if let Some(tasks) = backup.tasks {
+        for t in tasks {
+            if t.name.trim().is_empty() {
+                continue;
+            }
+            let natural_key = format!(
+                "{}:{}:{}",
+                t.name,
+                t.due_date.unwrap_or(0),
+                t.order_index
+            );
+            let task_sync_id = deterministic_sync_id("task", &natural_key);
+            let priority = if t.priority == 0 { 3 } else { t.priority };
+
+            tx.execute(
+                "INSERT INTO tasks (
+                    sync_id, name, is_completed, completion_date, priority,
+                    tag, order_index, notes, due_date, end_date,
+                    reminder_minutes_before, recurrence_id, is_archived,
+                    completion_note, updated_at, is_dirty
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 1)
+                 ON CONFLICT(sync_id) DO UPDATE SET
+                    is_completed = excluded.is_completed,
+                    completion_date = excluded.completion_date,
+                    priority = excluded.priority,
+                    tag = excluded.tag,
+                    order_index = excluded.order_index,
+                    notes = excluded.notes,
+                    due_date = excluded.due_date,
+                    end_date = excluded.end_date,
+                    reminder_minutes_before = excluded.reminder_minutes_before,
+                    recurrence_id = excluded.recurrence_id,
+                    is_archived = excluded.is_archived,
+                    completion_note = excluded.completion_note,
+                    updated_at = excluded.updated_at,
+                    deleted_at = NULL,
+                    is_dirty = 1",
+                params![
+                    task_sync_id,
+                    t.name.trim(),
+                    t.is_completed as i32,
+                    t.completion_date,
+                    priority,
+                    t.tag,
+                    t.order_index,
+                    t.notes,
+                    t.due_date,
+                    t.end_date,
+                    t.reminder_minutes_before,
+                    t.recurrence_id,
+                    t.is_archived as i32,
+                    t.completion_note,
+                    now
+                ],
+            )
+            .map_err(|e| format!("Erro ao importar tarefa: {e}"))?;
+
+            for (idx, sub) in t.sub_tasks.into_iter().enumerate() {
+                if sub.name.trim().is_empty() {
+                    continue;
+                }
+                let sub_sync_id =
+                    deterministic_sync_id("subtask", &format!("{task_sync_id}:{idx}:{}", sub.name));
+                tx.execute(
+                    "INSERT INTO subtasks (sync_id, task_sync_id, name, is_completed, order_index, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                     ON CONFLICT(sync_id) DO UPDATE SET
+                        is_completed = excluded.is_completed,
+                        updated_at = excluded.updated_at,
+                        deleted_at = NULL",
+                    params![
+                        sub_sync_id,
+                        task_sync_id,
+                        sub.name.trim(),
+                        sub.is_completed as i32,
+                        idx as i32,
+                        now
+                    ],
+                )
+                .map_err(|e| format!("Erro ao importar subtarefa: {e}"))?;
+            }
+            summary.tasks += 1;
+        }
+    }
+
+    if let Some(lists) = backup.lists {
+        for l in lists {
+            let title = if l.name.trim().is_empty() {
+                "Sem título"
+            } else {
+                l.name.trim()
+            };
+            let sync_id = deterministic_sync_id("list", &format!("{}:{}", title, l.order_index));
+            tx.execute(
+                "INSERT INTO lists (
+                    sync_id, name, content, tag, background_color,
+                    is_pinned, order_index, is_archived, updated_at, is_dirty
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1)
+                 ON CONFLICT(sync_id) DO UPDATE SET
+                    content = excluded.content,
+                    tag = excluded.tag,
+                    background_color = excluded.background_color,
+                    is_pinned = excluded.is_pinned,
+                    order_index = excluded.order_index,
+                    is_archived = excluded.is_archived,
+                    updated_at = excluded.updated_at,
+                    deleted_at = NULL,
+                    is_dirty = 1",
+                params![
+                    sync_id,
+                    title,
+                    l.content,
+                    l.tag,
+                    l.background_color,
+                    l.is_pinned as i32,
+                    l.order_index,
+                    l.is_archived as i32,
+                    now
+                ],
+            )
+            .map_err(|e| format!("Erro ao importar lista: {e}"))?;
+            summary.lists += 1;
+        }
+    }
+
+    if let Some(entries) = backup.diary_entries {
+        for d in entries {
+            let date_iso = millis_to_iso_date(d.date_millis);
+            let sync_id = deterministic_sync_id("diary", &date_iso);
+            let updated_at = d.updated_at.unwrap_or(now);
+            tx.execute(
+                "INSERT INTO diary_entries (sync_id, date_iso, content, updated_at, is_dirty)
+                 VALUES (?1, ?2, ?3, ?4, 1)
+                 ON CONFLICT(date_iso) DO UPDATE SET
+                    content = excluded.content,
+                    updated_at = excluded.updated_at,
+                    deleted_at = NULL,
+                    is_dirty = 1",
+                params![sync_id, date_iso, d.content, updated_at],
+            )
+            .map_err(|e| format!("Erro ao importar diário: {e}"))?;
+            summary.diary_entries += 1;
+        }
+    }
+
+    tx.commit()
+        .map_err(|e| format!("Erro ao gravar importação: {e}"))?;
+
+    Ok(summary)
+}
+
+fn iso_date_to_millis(date_iso: &str) -> i64 {
+    if let Ok(nd) = chrono::NaiveDate::parse_from_str(date_iso, "%Y-%m-%d") {
+        if let Some(naive_dt) = nd.and_hms_opt(0, 0, 0) {
+            if let Some(local_dt) = Local.from_local_datetime(&naive_dt).single() {
+                return local_dt.timestamp_millis();
+            }
+        }
+    }
+    0
+}
+
+pub fn export_backup_file(conn: &Connection, path: &Path) -> Result<(), String> {
+    let mut tags = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare("SELECT name, color, type FROM tags WHERE deleted_at IS NULL")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(AndroidTag {
+                    name: r.get(0)?,
+                    color: r.get(1)?,
+                    tag_type: Some(r.get(2)?),
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        for row in rows.flatten() {
+            tags.push(row);
+        }
+    }
+
+    let mut streaks = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT name, type, is_archived, order_index, remind_hour, remind_minute, tag, completed_dates_json, notify_days_json, history_json
+                 FROM streaks WHERE deleted_at IS NULL",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                let completed_json: String = r.get(7)?;
+                let notify_json: String = r.get(8)?;
+                let history_json: String = r.get(9)?;
+                Ok(AndroidStreak {
+                    name: r.get(0)?,
+                    streak_type: r.get(1)?,
+                    is_archived: r.get::<_, i32>(2)? != 0,
+                    order_index: r.get(3)?,
+                    remind_hour: r.get(4)?,
+                    remind_minute: r.get(5)?,
+                    tag: r.get(6)?,
+                    completed_dates: serde_json::from_str(&completed_json).unwrap_or_default(),
+                    notify_days: serde_json::from_str(&notify_json).unwrap_or_default(),
+                    history: serde_json::from_str(&history_json).unwrap_or_default(),
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        for row in rows.flatten() {
+            streaks.push(row);
+        }
+    }
+
+    let mut tasks = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT sync_id, name, is_completed, completion_date, priority, tag, order_index, notes, due_date, end_date, reminder_minutes_before, recurrence_id, is_archived, completion_note
+                 FROM tasks WHERE deleted_at IS NULL",
+            )
+            .map_err(|e| e.to_string())?;
+        let mut sub_stmt = conn
+            .prepare("SELECT name, is_completed FROM subtasks WHERE task_sync_id = ?1 AND deleted_at IS NULL ORDER BY order_index ASC")
+            .map_err(|e| e.to_string())?;
+
+        let rows = stmt
+            .query_map([], |r| {
+                let sync_id: String = r.get(0)?;
+                Ok((
+                    sync_id,
+                    AndroidTask {
+                        name: r.get(1)?,
+                        is_completed: r.get::<_, i32>(2)? != 0,
+                        completion_date: r.get(3)?,
+                        sub_tasks: Vec::new(),
+                        priority: r.get(4)?,
+                        tag: r.get(5)?,
+                        order_index: r.get(6)?,
+                        notes: r.get(7)?,
+                        due_date: r.get(8)?,
+                        end_date: r.get(9)?,
+                        reminder_minutes_before: r.get(10)?,
+                        recurrence_id: r.get(11)?,
+                        is_archived: r.get::<_, i32>(12)? != 0,
+                        completion_note: r.get(13)?,
+                    },
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+
+        for (sync_id, mut task) in rows.flatten() {
+            if let Ok(sub_rows) = sub_stmt.query_map([sync_id], |sr| {
+                Ok(AndroidSubTask {
+                    name: sr.get(0)?,
+                    is_completed: sr.get::<_, i32>(1)? != 0,
+                })
+            }) {
+                task.sub_tasks = sub_rows.flatten().collect();
+            }
+            tasks.push(task);
+        }
+    }
+
+    let mut lists = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare("SELECT name, content, tag, background_color, is_pinned, order_index, is_archived FROM lists WHERE deleted_at IS NULL")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(AndroidList {
+                    name: r.get(0)?,
+                    content: r.get(1)?,
+                    tag: r.get(2)?,
+                    background_color: r.get(3)?,
+                    is_pinned: r.get::<_, i32>(4)? != 0,
+                    order_index: r.get(5)?,
+                    is_archived: r.get::<_, i32>(6)? != 0,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        for row in rows.flatten() {
+            lists.push(row);
+        }
+    }
+
+    let mut diary_entries = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare("SELECT date_iso, content, updated_at FROM diary_entries WHERE deleted_at IS NULL")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                let date_iso: String = r.get(0)?;
+                Ok(AndroidDiaryEntry {
+                    date_millis: iso_date_to_millis(&date_iso),
+                    content: r.get(1)?,
+                    updated_at: Some(r.get(2)?),
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        for row in rows.flatten() {
+            diary_entries.push(row);
+        }
+    }
+
+    let backup = AndroidBackup {
+        tags: Some(tags),
+        tasks: Some(tasks),
+        streaks: Some(streaks),
+        lists: Some(lists),
+        diary_entries: Some(diary_entries),
+    };
+    let json = serde_json::to_string_pretty(&backup).map_err(|e| e.to_string())?;
+    fs::write(path, json).map_err(|e| format!("Erro ao gravar ficheiro JSON: {e}"))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::random_bytes;
+    use crate::db::open_encrypted_db;
+    use uuid::Uuid;
+
+    #[test]
+    fn import_handles_nulls_and_is_idempotent_with_roundtrip_export() {
+        let dir = std::env::temp_dir().join(format!("mystreaks_imp_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("test.db");
+        let import_path = dir.join("backup.json");
+        let export_path = dir.join("export.json");
+
+        let dek = random_bytes::<32>();
+        let mut conn = open_encrypted_db(&db_path, &dek).unwrap();
+
+        let sample_json = r##"{
+            "tags": [{"name": "Saúde", "color": "#4CAF50", "type": "S"}],
+            "streaks": [{
+                "name": "Água 2L",
+                "type": "D",
+                "completedDates": null,
+                "notifyDays": null,
+                "history": null
+            }],
+            "tasks": [{
+                "name": "Comprar café",
+                "priority": 1,
+                "subTasks": null,
+                "notes": "Moído"
+            }, {
+                "name": "Projeto",
+                "priority": 2,
+                "subTasks": [{"name": "Passo 1", "isCompleted": true}]
+            }],
+            "lists": [{
+                "name": "Ideias",
+                "content": "<b>Texto</b>",
+                "isPinned": true
+            }],
+            "diaryEntries": [{
+                "dateMillis": 1733702400000,
+                "content": "Bom dia!"
+            }]
+        }"##;
+        fs::write(&import_path, sample_json).unwrap();
+
+        let s1 = import_backup_file(&mut conn, &import_path).unwrap();
+        assert_eq!(s1.tags, 1);
+        assert_eq!(s1.streaks, 1);
+        assert_eq!(s1.tasks, 2);
+        assert_eq!(s1.lists, 1);
+        assert_eq!(s1.diary_entries, 1);
+
+        // Re-importing same backup must update in place without duplicating rows
+        import_backup_file(&mut conn, &import_path).unwrap();
+        let task_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM tasks", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(task_count, 2);
+
+        // Export and verify valid JSON roundtrip
+        export_backup_file(&conn, &export_path).unwrap();
+        let exported_raw = fs::read_to_string(&export_path).unwrap();
+        let parsed: AndroidBackup = serde_json::from_str(&exported_raw).unwrap();
+        assert_eq!(parsed.tasks.unwrap().len(), 2);
+        assert_eq!(parsed.streaks.unwrap().len(), 1);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+}

@@ -1,0 +1,67 @@
+mod commands;
+mod crypto;
+mod db;
+mod importer;
+mod notifications;
+mod tray;
+
+use commands::AppState;
+use std::sync::Mutex;
+use tauri::Manager;
+use tauri_plugin_autostart::MacosLauncher;
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_autostart::init(
+            MacosLauncher::LaunchAgent,
+            Some(vec!["--minimized"]),
+        ))
+        .setup(|app| {
+            let app_dir = commands::init_app_dir(app.handle())?;
+            app.manage(AppState {
+                db: Mutex::new(None),
+                app_dir,
+            });
+            tray::setup_tray(app.handle())?;
+            notifications::start_notification_scheduler(app.handle().clone());
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            tray::handle_window_close_to_tray(window, event);
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::get_vault_status,
+            commands::setup_vault,
+            commands::unlock_vault,
+            commands::lock_vault,
+            commands::change_master_password,
+            commands::import_android_backup,
+            commands::export_android_backup,
+            commands::get_tags,
+            commands::get_streaks,
+            commands::create_streak,
+            commands::toggle_streak_today,
+            commands::archive_streak,
+            commands::delete_streak,
+            commands::get_tasks,
+            commands::create_task,
+            commands::toggle_task,
+            commands::toggle_subtask,
+            commands::archive_task,
+            commands::delete_task,
+            commands::get_tasks_in_range,
+            commands::create_week_activities,
+            commands::delete_week_series,
+            commands::get_diary_entry,
+            commands::upsert_diary_entry,
+            commands::get_diary_month_dates,
+            commands::get_lists,
+            commands::upsert_list,
+            commands::delete_list,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running MyStreaks Desktop");
+}
