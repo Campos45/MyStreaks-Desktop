@@ -7,7 +7,11 @@ import { pool } from "./db.js";
 const googleClient = new OAuth2Client(process.env.GOOGLE_CLIENT_ID);
 
 function getAcceptedAudiences(): string[] {
-  return [process.env.GOOGLE_CLIENT_ID, process.env.GOOGLE_DESKTOP_CLIENT_ID]
+  return [
+    process.env.GOOGLE_CLIENT_ID,
+    process.env.GOOGLE_DESKTOP_CLIENT_ID,
+    process.env.GOOGLE_ANDROID_CLIENT_ID,
+  ]
     .map((s) => (s || "").trim())
     .filter(Boolean);
 }
@@ -15,12 +19,21 @@ function getAcceptedAudiences(): string[] {
 export function getPublicAuthConfig(): {
   googleClientId: string;
   desktopClientId: string;
+  androidClientId: string;
+  hasClientSecret: boolean;
 } {
   const webId = (process.env.GOOGLE_CLIENT_ID || "").trim();
   const desktopId = (process.env.GOOGLE_DESKTOP_CLIENT_ID || webId).trim();
+  const androidId = (process.env.GOOGLE_ANDROID_CLIENT_ID || "").trim();
+  const hasSecret = Boolean(
+    (process.env.GOOGLE_CLIENT_SECRET || "").trim() ||
+      (process.env.GOOGLE_DESKTOP_CLIENT_SECRET || "").trim()
+  );
   return {
     googleClientId: webId,
     desktopClientId: desktopId,
+    androidClientId: androidId,
+    hasClientSecret: hasSecret,
   };
 }
 
@@ -107,43 +120,81 @@ export async function exchangeGoogleCodeAndIssueTokens(
   code: string,
   codeVerifier: string,
   redirectUri: string,
-  deviceName: string
+  deviceName: string,
+  requestedClientId?: string
 ): Promise<{ accessToken: string; refreshToken: string; userId: string; email: string }> {
   const { desktopClientId } = getPublicAuthConfig();
-  if (!desktopClientId) {
+  const accepted = getAcceptedAudiences();
+  const reqCid = (requestedClientId || "").trim();
+  const usedClientId = reqCid || desktopClientId;
+
+  if (!usedClientId) {
     throw new Error("GOOGLE_CLIENT_ID / GOOGLE_DESKTOP_CLIENT_ID não configurado no servidor.");
   }
-
-  const params = new URLSearchParams({
-    code: code.trim(),
-    client_id: desktopClientId,
-    redirect_uri: redirectUri.trim(),
-    code_verifier: codeVerifier.trim(),
-    grant_type: "authorization_code",
-  });
-  const clientSecret = (process.env.GOOGLE_CLIENT_SECRET || "").trim();
-  if (clientSecret) {
-    params.set("client_secret", clientSecret);
+  if (!accepted.includes(usedClientId)) {
+    throw new Error("Client ID OAuth não autorizado neste servidor.");
   }
 
-  const tokenResp = await fetch("https://oauth2.googleapis.com/token", {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: params.toString(),
-  });
+  const desktopSecret = (process.env.GOOGLE_DESKTOP_CLIENT_SECRET || "").trim();
+  const webSecret = (process.env.GOOGLE_CLIENT_SECRET || "").trim();
+  const secretCandidates = Array.from(
+    new Set([desktopSecret, webSecret, ""].filter((v, idx, arr) => idx === arr.indexOf(v)))
+  );
 
-  const tokenData = (await tokenResp.json()) as {
-    id_token?: string;
-    error?: string;
-    error_description?: string;
-  };
+  let lastError = "Falha desconhecida no OAuth Google";
+  let lastErrorCode = "";
 
-  if (!tokenResp.ok || tokenData.error || !tokenData.id_token) {
-    const detail = tokenData.error_description || tokenData.error || `HTTP ${tokenResp.status}`;
-    throw new Error(`Erro Google OAuth: ${detail}`);
+  for (const candidateSecret of secretCandidates) {
+    const params = new URLSearchParams({
+      code: code.trim(),
+      client_id: usedClientId,
+      redirect_uri: redirectUri.trim(),
+      code_verifier: codeVerifier.trim(),
+      grant_type: "authorization_code",
+    });
+    if (candidateSecret) {
+      params.set("client_secret", candidateSecret);
+    }
+
+    const tokenResp = await fetch("https://oauth2.googleapis.com/token", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: params.toString(),
+    });
+
+    const tokenData = (await tokenResp.json()) as {
+      id_token?: string;
+      error?: string;
+      error_description?: string;
+    };
+
+    if (tokenResp.ok && !tokenData.error && tokenData.id_token) {
+      return verifyGoogleAndIssueTokens(tokenData.id_token, deviceName);
+    }
+
+    lastErrorCode = tokenData.error || `HTTP_${tokenResp.status}`;
+    lastError = tokenData.error_description || tokenData.error || `HTTP ${tokenResp.status}`;
+
+    // Only retry another secret candidate if failure is due to client_secret mismatch/missing
+    const retryableSecretErr =
+      lastErrorCode === "invalid_client" ||
+      lastError.toLowerCase().includes("client_secret");
+    if (!retryableSecretErr) {
+      break;
+    }
   }
 
-  return verifyGoogleAndIssueTokens(tokenData.id_token, deviceName);
+  if (lastError.toLowerCase().includes("client_secret is missing")) {
+    throw new Error(
+      "Falta definir GOOGLE_CLIENT_SECRET no .env do servidor CasaOS (copia o Client Secret do teu OAuth Client na Google Cloud Console e faz 'docker compose up -d')."
+    );
+  }
+  if (lastErrorCode === "redirect_uri_mismatch" || lastError.toLowerCase().includes("redirect_uri_mismatch")) {
+    throw new Error(
+      "redirect_uri_mismatch na Google: usa um OAuth Client do tipo 'Desktop app' em GOOGLE_DESKTOP_CLIENT_ID ou adiciona http://127.0.0.1:53682/callback aos Authorized redirect URIs na Google Cloud Console."
+    );
+  }
+  throw new Error(`Erro Google OAuth (${lastErrorCode}): ${lastError}`);
 }
 
 function device_nameOrDefault(name: string): string {

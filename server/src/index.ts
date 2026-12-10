@@ -49,9 +49,15 @@ app.get("/health", async () => ({ status: "ok", e2ee: true }));
 app.get("/auth/config", async () => getPublicAuthConfig());
 
 app.post<{
-  Body: { code: string; codeVerifier: string; redirectUri: string; deviceName?: string };
+  Body: {
+    code: string;
+    codeVerifier: string;
+    redirectUri: string;
+    clientId?: string;
+    deviceName?: string;
+  };
 }>("/auth/google-code", async (request, reply) => {
-  const { code, codeVerifier, redirectUri, deviceName } = request.body || {};
+  const { code, codeVerifier, redirectUri, clientId, deviceName } = request.body || {};
   if (!code || !codeVerifier || !redirectUri) {
     return reply.code(400).send({ error: "code, codeVerifier e redirectUri obrigatórios." });
   }
@@ -60,7 +66,8 @@ app.post<{
       code,
       codeVerifier,
       redirectUri,
-      deviceName || "Desktop"
+      deviceName || "Desktop",
+      clientId
     );
   } catch (err) {
     return reply.code(401).send({ error: (err as Error).message });

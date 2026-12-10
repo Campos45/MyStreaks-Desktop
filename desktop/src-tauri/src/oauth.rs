@@ -86,8 +86,9 @@ pub fn run_google_loopback_pkce_code(client_id: &str) -> Result<OAuthCodeResult,
         return Err("Google Client ID é obrigatório.".into());
     }
 
-    let listener =
-        TcpListener::bind("127.0.0.1:0").map_err(|e| format!("Erro ao abrir porta local: {e}"))?;
+    let listener = TcpListener::bind("127.0.0.1:53682")
+        .or_else(|_| TcpListener::bind("127.0.0.1:0"))
+        .map_err(|e| format!("Erro ao abrir porta local: {e}"))?;
     let port = listener
         .local_addr()
         .map_err(|e| format!("Erro ao ler porta local: {e}"))?
