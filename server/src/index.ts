@@ -7,6 +7,8 @@ import {
   exchangeGoogleCodeAndIssueTokens,
   getPublicAuthConfig,
   listUserDevices,
+  loginLocalUser,
+  registerLocalUser,
   requireAuth,
   revokeRefreshTokenByValue,
   revokeUserDevice,
@@ -22,6 +24,7 @@ import {
 import { initDatabase, pool } from "./db.js";
 import {
   cleanupOldTombstones,
+  getSyncSummary,
   pullRecords,
   pushRecords,
   type PushRecordInput,
@@ -73,6 +76,36 @@ app.post<{
     return reply.code(401).send({ error: (err as Error).message });
   }
 });
+
+app.post<{ Body: { username: string; password: string; deviceName?: string } }>(
+  "/auth/register",
+  async (request, reply) => {
+    const { username, password, deviceName } = request.body || {};
+    if (!username || !password) {
+      return reply.code(400).send({ error: "username e password obrigatórios." });
+    }
+    try {
+      return await registerLocalUser(username, password, deviceName || "Desktop");
+    } catch (err) {
+      return reply.code(400).send({ error: (err as Error).message });
+    }
+  }
+);
+
+app.post<{ Body: { username: string; password: string; deviceName?: string } }>(
+  "/auth/login",
+  async (request, reply) => {
+    const { username, password, deviceName } = request.body || {};
+    if (!username || !password) {
+      return reply.code(400).send({ error: "username e password obrigatórios." });
+    }
+    try {
+      return await loginLocalUser(username, password, deviceName || "Desktop");
+    } catch (err) {
+      return reply.code(401).send({ error: (err as Error).message });
+    }
+  }
+);
 
 app.post<{ Body: { idToken: string; deviceName?: string } }>(
   "/auth/google",
@@ -135,7 +168,9 @@ app.delete<{ Params: { id: string } }>(
   }
 );
 
-app.post<{ Body: { records: PushRecordInput[] } }>(
+app.post<{
+  Body: { records: PushRecordInput[]; deviceName?: string; forceOverwriteOlder?: boolean };
+}>(
   "/sync/push",
   { preHandler: requireAuth },
   async (request, reply) => {
@@ -145,12 +180,19 @@ app.post<{ Body: { records: PushRecordInput[] } }>(
       return reply.code(400).send({ error: "records deve ser um array." });
     }
     try {
-      return await pushRecords(user.sub, records);
+      const device = request.body?.deviceName || user.deviceName;
+      const forceOlder = Boolean(request.body?.forceOverwriteOlder);
+      return await pushRecords(user.sub, records, device, forceOlder);
     } catch (err) {
       return reply.code(400).send({ error: (err as Error).message });
     }
   }
 );
+
+app.get("/sync/summary", { preHandler: requireAuth }, async (request) => {
+  const user = (request as AuthedRequest).user;
+  return await getSyncSummary(user.sub);
+});
 
 app.get<{ Querystring: { since_revision?: string; limit?: string } }>(
   "/sync/pull",

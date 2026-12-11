@@ -29,7 +29,9 @@ export interface ConflictRecord {
 
 export async function pushRecords(
   userId: string,
-  records: PushRecordInput[]
+  records: PushRecordInput[],
+  deviceName?: string,
+  forceOverwriteOlder = false
 ): Promise<{ applied: AppliedRecord[]; conflicts: ConflictRecord[]; latestRevision: number }> {
   for (const rec of records) {
     if (!VALID_ENTITY_TYPES.has(rec.entityType)) {
@@ -117,7 +119,9 @@ export async function pushRecords(
       for (const rec of records) {
         const key = `${rec.entityType}:${rec.syncId}`;
         const existing = existingMap.get(key);
-        if (existing && existing.revision > rec.baseRevision) {
+        const isOlderThanServer =
+          !forceOverwriteOlder && existing && existing.updatedAt - rec.updatedAt > 60_000;
+        if (existing && (existing.revision > rec.baseRevision || isOlderThanServer)) {
           conflicts.push({
             entityType: rec.entityType,
             syncId: rec.syncId,
@@ -152,16 +156,18 @@ export async function pushRecords(
       }
 
       if (toUpsert.length > 0) {
+        const cleanDevice = deviceName?.trim() || null;
         await client.query(
-          `INSERT INTO encrypted_records (user_id, entity_type, sync_id, revision, ciphertext_b64, updated_at, deleted_at)
-           SELECT $1, u.entity_type, u.sync_id, u.revision, u.ciphertext_b64, u.updated_at, u.deleted_at
+          `INSERT INTO encrypted_records (user_id, entity_type, sync_id, revision, ciphertext_b64, updated_at, deleted_at, updated_by_device)
+           SELECT $1, u.entity_type, u.sync_id, u.revision, u.ciphertext_b64, u.updated_at, u.deleted_at, $8
            FROM unnest($2::text[], $3::text[], $4::bigint[], $5::text[], $6::bigint[], $7::bigint[])
              AS u(entity_type, sync_id, revision, ciphertext_b64, updated_at, deleted_at)
            ON CONFLICT (user_id, entity_type, sync_id) DO UPDATE SET
              revision = EXCLUDED.revision,
              ciphertext_b64 = EXCLUDED.ciphertext_b64,
              updated_at = EXCLUDED.updated_at,
-             deleted_at = EXCLUDED.deleted_at`,
+             deleted_at = EXCLUDED.deleted_at,
+             updated_by_device = EXCLUDED.updated_by_device`,
           [
             userId,
             toUpsert.map((u) => u.entityType),
@@ -170,15 +176,25 @@ export async function pushRecords(
             toUpsert.map((u) => u.ciphertextB64),
             toUpsert.map((u) => u.updatedAt),
             toUpsert.map((u) => u.deletedAt),
+            cleanDevice,
           ]
         );
       }
     }
 
-    await client.query("UPDATE users SET next_revision = $1 WHERE id = $2", [
-      currentRev,
-      userId,
-    ]);
+    if (records.length > 0 && applied.length > 0) {
+      const nowMs = Date.now();
+      const cleanDevice = deviceName?.trim() || null;
+      await client.query(
+        "UPDATE users SET next_revision = $1, last_sync_at = $2, last_sync_device = COALESCE($3, last_sync_device) WHERE id = $4",
+        [currentRev, nowMs, cleanDevice, userId]
+      );
+    } else {
+      await client.query("UPDATE users SET next_revision = $1 WHERE id = $2", [
+        currentRev,
+        userId,
+      ]);
+    }
     await client.query("COMMIT");
 
     return { applied, conflicts, latestRevision: currentRev };
@@ -248,6 +264,77 @@ export async function pullRecords(
       updatedAt: Number(r.updated_at),
       deletedAt: r.deleted_at ? Number(r.deleted_at) : null,
     })),
+  };
+}
+
+export async function getSyncSummary(userId: string): Promise<{
+  latestRevision: number;
+  lastSyncAt: number | null;
+  lastSyncDevice: string | null;
+  totalRecords: number;
+  activeRecords: number;
+  deletedRecords: number;
+  byType: Record<string, number>;
+}> {
+  const userRow = await pool.query<{
+    next_revision: string;
+    last_sync_at: string | null;
+    last_sync_device: string | null;
+  }>("SELECT next_revision, last_sync_at, last_sync_device FROM users WHERE id = $1", [userId]);
+
+  const countsRes = await pool.query<{
+    entity_type: string;
+    active_cnt: string;
+    deleted_cnt: string;
+    max_ua: string | null;
+  }>(
+    `SELECT entity_type,
+            COUNT(*) FILTER (WHERE deleted_at IS NULL) AS active_cnt,
+            COUNT(*) FILTER (WHERE deleted_at IS NOT NULL) AS deleted_cnt,
+            MAX(updated_at) AS max_ua
+     FROM encrypted_records
+     WHERE user_id = $1
+     GROUP BY entity_type`,
+    [userId]
+  );
+
+  const byType: Record<string, number> = {
+    streak: 0,
+    task: 0,
+    list: 0,
+    tag: 0,
+    diary: 0,
+  };
+  let activeRecords = 0;
+  let deletedRecords = 0;
+  let fallbackMaxUa = 0;
+
+  for (const r of countsRes.rows) {
+    const act = Number(r.active_cnt || 0);
+    const del = Number(r.deleted_cnt || 0);
+    byType[r.entity_type] = act;
+    activeRecords += act;
+    deletedRecords += del;
+    if (r.max_ua) {
+      fallbackMaxUa = Math.max(fallbackMaxUa, Number(r.max_ua));
+    }
+  }
+
+  const u = userRow.rows[0];
+  const lastSyncAt = u?.last_sync_at
+    ? Number(u.last_sync_at)
+    : fallbackMaxUa > 0
+      ? fallbackMaxUa
+      : null;
+
+  return {
+    latestRevision: u ? Number(u.next_revision) : 0,
+    lastSyncAt,
+    lastSyncDevice: u?.last_sync_device || null,
+    totalRecords: activeRecords + deletedRecords,
+    activeRecords,
+    deletedRecords,
+    byType,
   };
 }
 

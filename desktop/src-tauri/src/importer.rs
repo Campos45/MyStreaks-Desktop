@@ -154,8 +154,12 @@ fn millis_to_iso_date(millis: i64) -> String {
 
 pub fn import_backup_file(conn: &mut Connection, path: &Path) -> Result<ImportSummary, String> {
     let raw = fs::read_to_string(path).map_err(|e| format!("Erro ao ler ficheiro JSON: {e}"))?;
+    import_backup_json(conn, &raw)
+}
+
+pub fn import_backup_json(conn: &mut Connection, raw: &str) -> Result<ImportSummary, String> {
     let backup: AndroidBackup =
-        serde_json::from_str(&raw).map_err(|e| format!("JSON inválido: {e}"))?;
+        serde_json::from_str(raw).map_err(|e| format!("JSON inválido: {e}"))?;
 
     let now = chrono::Utc::now().timestamp_millis();
     let tx = conn
@@ -466,6 +470,12 @@ fn iso_date_to_millis(date_iso: &str) -> i64 {
 }
 
 pub fn export_backup_file(conn: &Connection, path: &Path) -> Result<(), String> {
+    let json = export_backup_json(conn)?;
+    fs::write(path, json).map_err(|e| format!("Erro ao gravar ficheiro JSON: {e}"))?;
+    Ok(())
+}
+
+pub fn export_backup_json(conn: &Connection) -> Result<String, String> {
     let mut tags = Vec::new();
     {
         let mut stmt = conn
@@ -625,8 +635,7 @@ pub fn export_backup_file(conn: &Connection, path: &Path) -> Result<(), String> 
         diary_entries: Some(diary_entries),
     };
     let json = serde_json::to_string_pretty(&backup).map_err(|e| e.to_string())?;
-    fs::write(path, json).map_err(|e| format!("Erro ao gravar ficheiro JSON: {e}"))?;
-    Ok(())
+    Ok(json)
 }
 
 #[cfg(test)]

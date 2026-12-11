@@ -9,12 +9,12 @@ import {
   StickyNote,
   Settings,
   Lock,
-  ShieldCheck,
   KeyRound,
   AlertTriangle,
   RefreshCw,
   WifiOff,
   CheckCircle2,
+  ShieldAlert,
 } from "lucide-react";
 import StreaksView from "./components/StreaksView";
 import TasksView from "./components/TasksView";
@@ -23,22 +23,17 @@ import DiaryView from "./components/DiaryView";
 const ListsView = lazy(() => import("./components/ListsView"));
 import SettingsView from "./components/SettingsView";
 import ConflictsModal from "./components/ConflictsModal";
+import WelcomeAuthScreen from "./components/WelcomeAuthScreen";
+import SyncPreviewModal from "./components/SyncPreviewModal";
 import { TRANSLATIONS, type LangCode } from "./i18n";
 import type {
   SyncConfigDto,
   SyncConflictDto,
+  SyncPreviewDto,
   SyncStatusEvent,
   TagDto,
+  VaultStatus,
 } from "./types";
-
-type VaultStatus = {
-  is_initialized: boolean;
-  is_unlocked: boolean;
-};
-
-type SetupResponse = {
-  recovery_key: string;
-};
 
 type TabKey = "streaks" | "tasks" | "week" | "diary" | "lists" | "settings";
 
@@ -55,20 +50,8 @@ export default function App() {
   const [status, setStatus] = useState<VaultStatus | null>(null);
   const [activeTab, setActiveTab] = useState<TabKey>("streaks");
   const [password, setPassword] = useState("");
-  const [confirmPassword, setConfirmPassword] = useState("");
-  const [recoveryKey, setRecoveryKey] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
-
-  // Setup mode: create vs restore from server
-  const [setupMode, setSetupMode] = useState<"create" | "restore">("create");
-  const [restoreServerUrl, setRestoreServerUrl] = useState("");
-  const [restoreClientId, setRestoreClientId] = useState("");
-  const [restoreClientSecret, setRestoreClientSecret] = useState("");
-  const [showRestoreAdvanced, setShowRestoreAdvanced] = useState(false);
-  const [restoreUseRk, setRestoreUseRk] = useState(false);
-  const [restoreSecret, setRestoreSecret] = useState("");
-  const [restoreNewPw, setRestoreNewPw] = useState("");
 
   // Locked mode: password vs recovery key
   const [forgotMode, setForgotMode] = useState(false);
@@ -79,6 +62,8 @@ export default function App() {
   const [showConflicts, setShowConflicts] = useState(false);
   const [syncConfig, setSyncConfig] = useState<SyncConfigDto | null>(null);
   const [syncStatus, setSyncStatus] = useState<SyncStatusEvent | null>(null);
+  const [showSyncPreview, setShowSyncPreview] = useState(false);
+  const [startupPreviewChecked, setStartupPreviewChecked] = useState(false);
   const [showAdoptKeyModal, setShowAdoptKeyModal] = useState(false);
   const [adoptSecret, setAdoptSecret] = useState("");
   const [adoptUseRk, setAdoptUseRk] = useState(false);
@@ -131,12 +116,31 @@ export default function App() {
     }
   };
 
-  const refreshStatus = async () => {
+  const refreshStatus = async (openPreviewIfAuthenticated = false) => {
     try {
       const res = await invoke<VaultStatus>("get_vault_status");
       setStatus(res);
       if (res.is_unlocked) {
         await loadTagsAndConflicts();
+        if (openPreviewIfAuthenticated && res.is_authenticated) {
+          setShowSyncPreview(true);
+        } else if (!startupPreviewChecked && !res.needs_welcome && res.is_authenticated) {
+          setStartupPreviewChecked(true);
+          invoke<SyncPreviewDto>("get_sync_preview")
+            .then((preview) => {
+              const totalChanges =
+                preview.push_count +
+                preview.pull_new_count +
+                preview.pull_update_count +
+                preview.pull_delete_count +
+                preview.conflict_count +
+                preview.remote_older_count;
+              if (totalChanges > 0) {
+                setShowSyncPreview(true);
+              }
+            })
+            .catch(() => {});
+        }
       }
     } catch (err) {
       setError(String(err));
@@ -176,30 +180,6 @@ export default function App() {
     };
   }, [status?.is_unlocked, autoLockMinutes]);
 
-  const handleSetup = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setError(null);
-    if (password.length < 8) {
-      setError("A Master Password deve ter pelo menos 8 caracteres.");
-      return;
-    }
-    if (password !== confirmPassword) {
-      setError("As passwords não coincidem.");
-      return;
-    }
-    setLoading(true);
-    try {
-      const res = await invoke<SetupResponse>("setup_vault", { password });
-      setRecoveryKey(res.recovery_key);
-      setPassword("");
-      setConfirmPassword("");
-    } catch (err) {
-      setError(String(err));
-    } finally {
-      setLoading(false);
-    }
-  };
-
   const handleUnlock = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
@@ -235,30 +215,6 @@ export default function App() {
     }
   };
 
-  const handleRestoreFromServer = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setError(null);
-    setLoading(true);
-    try {
-      await invoke("restore_from_server_bundle", {
-        serverUrl: restoreServerUrl,
-        googleClientId: restoreClientId.trim() || null,
-        googleClientSecret: restoreClientSecret.trim() || null,
-        secret: restoreSecret,
-        useRecoveryKey: restoreUseRk,
-        newPassword: restoreUseRk ? restoreNewPw : null,
-        deviceName: navigator.platform || "Desktop",
-      });
-      setRestoreSecret("");
-      setRestoreNewPw("");
-      await refreshStatus();
-    } catch (err) {
-      setError(String(err));
-    } finally {
-      setLoading(false);
-    }
-  };
-
   const handleLock = async () => {
     await invoke("lock_vault");
     await refreshStatus();
@@ -272,197 +228,22 @@ export default function App() {
     );
   }
 
-  if (recoveryKey) {
+  if (status.needs_welcome || !status.is_initialized) {
     return (
-      <div className="min-h-screen flex items-center justify-center bg-slate-950 p-6">
-        <div className="max-w-lg w-full rounded-2xl border border-amber-500/30 bg-slate-900 p-6 shadow-xl">
-          <div className="flex items-center gap-3 text-amber-400 mb-3">
-            <KeyRound className="w-6 h-6" />
-            <h1 className="text-lg font-semibold">Guarda a tua Recovery Key</h1>
-          </div>
-          <p className="text-sm text-slate-300 mb-4">
-            Como a app usa encriptação Zero-Knowledge (SQLCipher + AES-256-GCM),
-            se perderes a Master Password esta chave é a <strong>única</strong> forma
-            de recuperar os teus dados.
-          </p>
-          <div className="rounded-xl bg-slate-950 border border-slate-800 p-4 font-mono text-sm text-emerald-400 break-all select-all mb-5">
-            {recoveryKey}
-          </div>
-          <button
-            onClick={async () => {
-              setRecoveryKey(null);
-              await refreshStatus();
-            }}
-            className="w-full rounded-xl bg-indigo-600 hover:bg-indigo-500 py-2.5 text-sm font-medium text-white transition"
-          >
-            Já guardei num local seguro — Entrar
-          </button>
-        </div>
-      </div>
-    );
-  }
-
-  if (!status.is_initialized) {
-    return (
-      <div className="min-h-screen flex items-center justify-center bg-slate-950 p-6">
-        <div className="max-w-md w-full rounded-2xl border border-slate-800 bg-slate-900 p-6 shadow-xl space-y-4">
-          <div className="flex items-center gap-3 text-indigo-400">
-            <ShieldCheck className="w-7 h-7" />
-            <div>
-              <h1 className="text-lg font-semibold text-white">MyStreaks Desktop</h1>
-              <p className="text-xs text-slate-400">
-                Encriptação Zero-Knowledge (SQLCipher + Argon2id)
-              </p>
-            </div>
-          </div>
-
-          <div className="grid grid-cols-2 gap-2 p-1 rounded-xl bg-slate-950 border border-slate-800">
-            <button
-              type="button"
-              onClick={() => {
-                setSetupMode("create");
-                setError(null);
-              }}
-              className={`py-1.5 rounded-lg text-xs font-medium transition ${
-                setupMode === "create"
-                  ? "bg-indigo-600 text-white"
-                  : "text-slate-400 hover:text-white"
-              }`}
-            >
-              Criar Novo Cofre
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setSetupMode("restore");
-                setError(null);
-              }}
-              className={`py-1.5 rounded-lg text-xs font-medium transition ${
-                setupMode === "restore"
-                  ? "bg-indigo-600 text-white"
-                  : "text-slate-400 hover:text-white"
-              }`}
-            >
-              Restaurar do Servidor
-            </button>
-          </div>
-
-          {error && (
-            <div className="rounded-lg bg-red-500/10 border border-red-500/30 p-3 text-xs text-red-300 flex items-center gap-2">
-              <AlertTriangle className="w-4 h-4 shrink-0" />
-              <span>{error}</span>
-            </div>
-          )}
-
-          {setupMode === "create" ? (
-            <form onSubmit={handleSetup} className="space-y-4">
-              <div>
-                <label className="block text-xs font-medium text-slate-300 mb-1">
-                  Master Password
-                </label>
-                <input
-                  type="password"
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  placeholder="Mínimo 8 caracteres"
-                  className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-sm text-white focus:outline-none focus:border-indigo-500"
-                  required
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-medium text-slate-300 mb-1">
-                  Confirmar Master Password
-                </label>
-                <input
-                  type="password"
-                  value={confirmPassword}
-                  onChange={(e) => setConfirmPassword(e.target.value)}
-                  placeholder="Repete a password"
-                  className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-sm text-white focus:outline-none focus:border-indigo-500"
-                  required
-                />
-              </div>
-
-              <button
-                type="submit"
-                disabled={loading}
-                className="w-full rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 py-2.5 text-sm font-medium text-white transition"
-              >
-                {loading ? "A gerar chaves..." : "Criar Cofre Encriptado"}
-              </button>
-            </form>
-          ) : (
-            <form onSubmit={handleRestoreFromServer} className="space-y-3">
-              <input
-                value={restoreServerUrl}
-                onChange={(e) => setRestoreServerUrl(e.target.value)}
-                placeholder="URL Tailscale (ex: http://100.x.y.z:8443)"
-                className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-xs text-white"
-                required
-              />
-              {showRestoreAdvanced && (
-                <div className="grid grid-cols-2 gap-2">
-                  <input
-                    value={restoreClientId}
-                    onChange={(e) => setRestoreClientId(e.target.value)}
-                    placeholder="Google Client ID (opc.)"
-                    className="rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-xs text-white"
-                  />
-                  <input
-                    type="password"
-                    value={restoreClientSecret}
-                    onChange={(e) => setRestoreClientSecret(e.target.value)}
-                    placeholder="Client Secret (opc.)"
-                    className="rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-xs text-white"
-                  />
-                </div>
-              )}
-              <button
-                type="button"
-                onClick={() => setShowRestoreAdvanced((v) => !v)}
-                className="text-[11px] text-slate-400 hover:text-slate-200 underline"
-              >
-                {showRestoreAdvanced ? "Ocultar avançado" : "Avançado (Client ID opcional)"}
-              </button>
-              <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={restoreUseRk}
-                  onChange={(e) => setRestoreUseRk(e.target.checked)}
-                  className="rounded border-slate-700 bg-slate-950"
-                />
-                Usar Recovery Key em vez da Master Password
-              </label>
-              <input
-                type={restoreUseRk ? "text" : "password"}
-                value={restoreSecret}
-                onChange={(e) => setRestoreSecret(e.target.value)}
-                placeholder={restoreUseRk ? "Recovery Key (XXXX-XXXX-...)" : "Master Password"}
-                className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-xs text-white"
-                required
-              />
-              {restoreUseRk && (
-                <input
-                  type="password"
-                  value={restoreNewPw}
-                  onChange={(e) => setRestoreNewPw(e.target.value)}
-                  placeholder="Definir nova Master Password (8+)"
-                  className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-xs text-white"
-                  required
-                />
-              )}
-              <button
-                type="submit"
-                disabled={loading}
-                className="w-full rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 py-2.5 text-sm font-medium text-white transition"
-              >
-                {loading ? "A autenticar e restaurar..." : "Entrar com Google e Restaurar"}
-              </button>
-            </form>
-          )}
-        </div>
-      </div>
+      <WelcomeAuthScreen
+        status={status}
+        onFinishedOffline={async () => {
+          await refreshStatus(false);
+        }}
+        onAuthenticatedComplete={async (hasKeyConflict) => {
+          await refreshStatus(false);
+          if (hasKeyConflict) {
+            setShowAdoptKeyModal(true);
+          } else {
+            setShowSyncPreview(true);
+          }
+        }}
+      />
     );
   }
 
@@ -549,6 +330,16 @@ export default function App() {
               ? "Voltar para Master Password"
               : "Esqueci a Master Password (usar Recovery Key)"}
           </button>
+          <button
+            type="button"
+            onClick={async () => {
+              await invoke("reset_welcome_state").catch(() => {});
+              await refreshStatus(false);
+            }}
+            className="w-full text-center text-[11px] text-slate-400 hover:text-slate-200 underline"
+          >
+            Voltar ao ecrã inicial de Login / Conta
+          </button>
         </div>
       </div>
     );
@@ -585,18 +376,32 @@ export default function App() {
 
         <div className="space-y-1.5">
           {syncConfig?.is_authenticated && (
-            <div className="px-3 py-1.5 rounded-xl text-[11px] flex items-center gap-2 text-slate-400 bg-slate-950/50 border border-slate-800/60">
+            <button
+              type="button"
+              onClick={() => setShowSyncPreview(true)}
+              title={syncStatus?.message || t.syncPreview}
+              className={`w-full px-3 py-1.5 rounded-xl text-[11px] flex items-center gap-2 border transition ${
+                syncStatus?.state === "warning"
+                  ? "text-amber-200 bg-amber-500/15 border-amber-500/40 hover:bg-amber-500/25"
+                  : syncStatus?.state === "error"
+                    ? "text-red-300 bg-red-500/10 border-red-500/30 hover:bg-red-500/20"
+                    : "text-slate-400 bg-slate-950/50 border-slate-800/60 hover:text-slate-200 hover:border-slate-700"
+              }`}
+            >
               {syncStatus?.state === "offline" ? (
                 <>
                   <WifiOff className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                   <span className="truncate">{t.offline}</span>
                 </>
+              ) : syncStatus?.state === "warning" ? (
+                <>
+                  <ShieldAlert className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                  <span className="truncate font-medium">{t.syncWarning}</span>
+                </>
               ) : syncStatus?.state === "error" ? (
                 <>
                   <AlertTriangle className="w-3.5 h-3.5 text-red-400 shrink-0" />
-                  <span className="truncate text-red-300" title={syncStatus.message}>
-                    {t.syncError}
-                  </span>
+                  <span className="truncate text-red-300">{t.syncError}</span>
                 </>
               ) : (
                 <>
@@ -604,7 +409,7 @@ export default function App() {
                   <span className="truncate">{t.synced}</span>
                 </>
               )}
-            </div>
+            </button>
           )}
           {syncConfig?.key_bundle_conflict && (
             <button
@@ -665,6 +470,11 @@ export default function App() {
             autoLockMinutes={autoLockMinutes}
             onChangeAutoLockMinutes={handleChangeAutoLockMinutes}
             onOpenAdoptKey={() => setShowAdoptKeyModal(true)}
+            onOpenSyncPreview={() => setShowSyncPreview(true)}
+            onSessionChanged={async () => {
+              await refreshStatus(false);
+              setSyncVersion((v) => v + 1);
+            }}
           />
         )}
       </main>
@@ -675,6 +485,17 @@ export default function App() {
           lang={lang}
           onClose={() => setShowConflicts(false)}
           onResolved={loadTagsAndConflicts}
+        />
+      )}
+
+      {showSyncPreview && (
+        <SyncPreviewModal
+          lang={lang}
+          onClose={() => setShowSyncPreview(false)}
+          onSynced={async () => {
+            await loadTagsAndConflicts();
+            setSyncVersion((v) => v + 1);
+          }}
         />
       )}
 

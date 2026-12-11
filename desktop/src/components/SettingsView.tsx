@@ -26,6 +26,8 @@ import {
   MonitorSmartphone,
   RotateCcw,
   Shield,
+  ShieldCheck,
+  UserPlus,
 } from "lucide-react";
 import { DATE_LOCALES, LANGUAGES, TRANSLATIONS, type LangCode } from "../i18n";
 import type {
@@ -33,6 +35,7 @@ import type {
   BackupSlotDto,
   DeviceDto,
   ImportSummary,
+  LocalCheckpointDto,
   MedalDto,
   SyncConfigDto,
   SyncResultDto,
@@ -51,6 +54,8 @@ export default function SettingsView({
   autoLockMinutes,
   onChangeAutoLockMinutes,
   onOpenAdoptKey,
+  onOpenSyncPreview,
+  onSessionChanged,
 }: {
   tags: TagDto[];
   onImported: () => Promise<void>;
@@ -62,6 +67,8 @@ export default function SettingsView({
   autoLockMinutes: number;
   onChangeAutoLockMinutes: (mins: number) => void;
   onOpenAdoptKey: () => void;
+  onOpenSyncPreview: () => void;
+  onSessionChanged: () => Promise<void>;
 }) {
   const [importing, setImporting] = useState(false);
   const [summary, setSummary] = useState<ImportSummary | null>(null);
@@ -78,15 +85,24 @@ export default function SettingsView({
   const [exportMsg, setExportMsg] = useState<string | null>(null);
 
   const [syncCfg, setSyncCfg] = useState<SyncConfigDto | null>(null);
-  const [serverUrl, setServerUrl] = useState("");
+  const [serverUrl, setServerUrl] = useState(
+    () => localStorage.getItem("mystreaks_server_url") || ""
+  );
+  const [syncAuthMode, setSyncAuthMode] = useState<"google" | "local">("google");
+  const [localUsername, setLocalUsername] = useState("");
+  const [localPassword, setLocalPassword] = useState("");
+  const [localIsRegister, setLocalIsRegister] = useState(false);
   const [googleClientId, setGoogleClientId] = useState("");
   const [googleClientSecret, setGoogleClientSecret] = useState("");
   const [showAdvancedOAuth, setShowAdvancedOAuth] = useState(false);
   const [oauthPending, setOauthPending] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [syncMsg, setSyncMsg] = useState<string | null>(null);
+  const [syncError, setSyncError] = useState<string | null>(null);
   const [backupSlots, setBackupSlots] = useState<BackupSlotDto[]>([]);
   const [restoringSlot, setRestoringSlot] = useState<number | null>(null);
+  const [checkpoints, setCheckpoints] = useState<LocalCheckpointDto[] | null>(null);
+  const [restoringCheckpointId, setRestoringCheckpointId] = useState<string | null>(null);
 
   const [medals, setMedals] = useState<MedalDto[] | null>(null);
   const [logs, setLogs] = useState<AppLogDto[] | null>(null);
@@ -136,7 +152,10 @@ export default function SettingsView({
       ]);
       setSyncCfg(cfg);
       setAutoUnlock(au);
-      setServerUrl(cfg.server_url);
+      if (cfg.server_url) {
+        setServerUrl(cfg.server_url);
+        localStorage.setItem("mystreaks_server_url", cfg.server_url);
+      }
       if (cfg.google_client_id) setGoogleClientId(cfg.google_client_id);
       if (cfg.is_authenticated) {
         const slots = await invoke<BackupSlotDto[]>("get_server_backup_status");
@@ -158,36 +177,88 @@ export default function SettingsView({
 
   const handleGoogleOAuth = async (e: React.FormEvent) => {
     e.preventDefault();
-    setError(null);
+    setSyncError(null);
     setSyncMsg(null);
+    if (!serverUrl.trim()) {
+      setSyncError("Indica o URL do servidor CasaOS/Tailscale.");
+      return;
+    }
+    localStorage.setItem("mystreaks_server_url", serverUrl.trim());
     setOauthPending(true);
     try {
       const cfg = await invoke<SyncConfigDto>("login_google_oauth", {
         serverUrl,
         googleClientId: googleClientId.trim() || null,
         googleClientSecret: googleClientSecret.trim() || null,
-        deviceName: navigator.platform || "Desktop",
+        deviceName: `MyStreaks Desktop (${navigator.platform || "PC"})`,
       });
       setSyncCfg(cfg);
       setGoogleClientSecret("");
       setSyncMsg(`Autenticado como ${cfg.email}`);
       await onImported();
       await loadSyncState();
+      if (!cfg.key_bundle_conflict) {
+        onOpenSyncPreview();
+      }
     } catch (err) {
-      setError(String(err));
+      setSyncError(String(err));
+    } finally {
+      setOauthPending(false);
+    }
+  };
+
+  const handleLocalSyncAuth = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSyncError(null);
+    setSyncMsg(null);
+    if (!serverUrl.trim() || !localUsername.trim() || !localPassword) {
+      setSyncError("Preenche o servidor, utilizador e password.");
+      return;
+    }
+    if (localIsRegister && localPassword.length < 8) {
+      setSyncError("A password da conta deve ter pelo menos 8 caracteres.");
+      return;
+    }
+    localStorage.setItem("mystreaks_server_url", serverUrl.trim());
+    setOauthPending(true);
+    try {
+      const cfg = await invoke<SyncConfigDto>("login_or_register_local_sync", {
+        serverUrl,
+        username: localUsername.trim(),
+        password: localPassword,
+        isRegister: localIsRegister,
+        deviceName: `MyStreaks Desktop (${navigator.platform || "PC"})`,
+      });
+      setSyncCfg(cfg);
+      setLocalPassword("");
+      setSyncMsg(`Autenticado como ${cfg.email}`);
+      await onImported();
+      await loadSyncState();
+      if (!cfg.key_bundle_conflict) {
+        onOpenSyncPreview();
+      }
+    } catch (err) {
+      setSyncError(String(err));
     } finally {
       setOauthPending(false);
     }
   };
 
   const handleLogoutSync = async () => {
+    setSyncError(null);
     await invoke("logout_sync");
     setSyncMsg("Sessão desligada.");
     await loadSyncState();
+    await onSessionChanged();
+  };
+
+  const handleReturnToLogin = async () => {
+    await invoke("reset_welcome_state");
+    await onSessionChanged();
   };
 
   const handleSyncNow = async () => {
-    setError(null);
+    setSyncError(null);
     setSyncMsg(null);
     setSyncing(true);
     try {
@@ -199,25 +270,64 @@ export default function SettingsView({
       await onImported();
       await loadSyncState();
     } catch (err) {
-      setError(String(err));
+      setSyncError(String(err));
     } finally {
       setSyncing(false);
     }
   };
 
+  const openCheckpoints = async () => {
+    setSyncError(null);
+    try {
+      const list = await invoke<LocalCheckpointDto[]>("list_local_checkpoints");
+      setCheckpoints(list);
+    } catch (err) {
+      setSyncError(String(err));
+    }
+  };
+
+  const handleCreateCheckpoint = async () => {
+    setSyncError(null);
+    try {
+      await invoke("create_local_checkpoint", {
+        reason: "Checkpoint manual nas Definições",
+      });
+      await openCheckpoints();
+    } catch (err) {
+      setSyncError(String(err));
+    }
+  };
+
+  const handleRestoreCheckpoint = async (id: string) => {
+    setSyncError(null);
+    setRestoringCheckpointId(id);
+    try {
+      const sum = await invoke<ImportSummary>("restore_local_checkpoint", { id });
+      setSyncMsg(
+        `Checkpoint restaurado: ${sum.streaks} streaks, ${sum.tasks} tarefas, ${sum.lists} listas.`
+      );
+      await onImported();
+      await openCheckpoints();
+    } catch (err) {
+      setSyncError(String(err));
+    } finally {
+      setRestoringCheckpointId(null);
+    }
+  };
+
   const handleRunServerBackup = async () => {
-    setError(null);
+    setSyncError(null);
     try {
       await invoke("trigger_server_backup");
       await loadSyncState();
       setSyncMsg("Backup rotativo (3 ficheiros SHA-256) executado no servidor.");
     } catch (err) {
-      setError(String(err));
+      setSyncError(String(err));
     }
   };
 
   const handleRestoreSlot = async (slotNum: number) => {
-    setError(null);
+    setSyncError(null);
     setRestoringSlot(slotNum);
     try {
       const count = await invoke<number>("restore_server_backup_slot", {
@@ -226,7 +336,7 @@ export default function SettingsView({
       setSyncMsg(`Backup #${slotNum} restaurado (${count} registos).`);
       await onImported();
     } catch (err) {
-      setError(String(err));
+      setSyncError(String(err));
     } finally {
       setRestoringSlot(null);
     }
@@ -582,7 +692,14 @@ export default function SettingsView({
           </div>
         )}
 
-        <form onSubmit={handleGoogleOAuth} className="space-y-2.5">
+        {syncError && (
+          <div className="rounded-xl bg-red-950/60 border border-red-500/40 p-3 text-xs text-red-200 flex items-start gap-2">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-red-400" />
+            <span className="flex-1 break-words">{syncError}</span>
+          </div>
+        )}
+
+        <div className="space-y-3">
           <input
             value={serverUrl}
             onChange={(e) => setServerUrl(e.target.value)}
@@ -598,56 +715,170 @@ export default function SettingsView({
           )}
 
           {!syncCfg?.is_authenticated && (
-            <>
-              <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="space-y-3 pt-1">
+              <div className="grid grid-cols-2 rounded-xl bg-slate-950 p-1 border border-slate-800 text-xs">
                 <button
-                  type="submit"
-                  disabled={oauthPending}
-                  className="rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 px-4 py-2 text-xs font-medium text-white"
+                  type="button"
+                  onClick={() => {
+                    setSyncAuthMode("google");
+                    setSyncError(null);
+                  }}
+                  className={`py-1.5 rounded-lg font-medium flex items-center justify-center gap-1.5 ${
+                    syncAuthMode === "google"
+                      ? "bg-indigo-600 text-white"
+                      : "text-slate-400 hover:text-white"
+                  }`}
                 >
-                  {oauthPending
-                    ? "A aguardar login no browser..."
-                    : "Entrar com Google (Browser)"}
+                  <Cloud className="w-3.5 h-3.5" /> Entrar com Google
                 </button>
                 <button
                   type="button"
-                  onClick={() => setShowAdvancedOAuth((v) => !v)}
-                  className="text-[11px] text-slate-400 hover:text-slate-200 underline"
+                  onClick={() => {
+                    setSyncAuthMode("local");
+                    setSyncError(null);
+                  }}
+                  className={`py-1.5 rounded-lg font-medium flex items-center justify-center gap-1.5 ${
+                    syncAuthMode === "local"
+                      ? "bg-indigo-600 text-white"
+                      : "text-slate-400 hover:text-white"
+                  }`}
                 >
-                  {showAdvancedOAuth ? "Ocultar avançado" : "Avançado (opcional)"}
+                  <UserPlus className="w-3.5 h-3.5" /> Conta no Servidor
                 </button>
               </div>
-              {showAdvancedOAuth && (
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
-                  <input
-                    value={googleClientId}
-                    onChange={(e) => setGoogleClientId(e.target.value)}
-                    placeholder="Google Client ID (opcional — obtido do servidor)"
-                    className="rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-xs text-white"
-                  />
-                  <input
-                    type="password"
-                    value={googleClientSecret}
-                    onChange={(e) => setGoogleClientSecret(e.target.value)}
-                    placeholder="Client Secret (opcional — gerido pelo servidor)"
-                    className="rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-xs text-white"
-                  />
-                </div>
+
+              {syncAuthMode === "google" ? (
+                <form onSubmit={handleGoogleOAuth} className="space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <button
+                      type="submit"
+                      disabled={oauthPending}
+                      className="rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 px-4 py-2 text-xs font-medium text-white"
+                    >
+                      {oauthPending
+                        ? "A aguardar login no browser..."
+                        : "Entrar com Google (Browser)"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowAdvancedOAuth((v) => !v)}
+                      className="text-[11px] text-slate-400 hover:text-slate-200 underline"
+                    >
+                      {showAdvancedOAuth ? "Ocultar avançado" : "Avançado (opcional)"}
+                    </button>
+                  </div>
+                  {showAdvancedOAuth && (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
+                      <input
+                        value={googleClientId}
+                        onChange={(e) => setGoogleClientId(e.target.value)}
+                        placeholder="Google Client ID (opcional — obtido do servidor)"
+                        className="rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-xs text-white"
+                      />
+                      <input
+                        type="password"
+                        value={googleClientSecret}
+                        onChange={(e) => setGoogleClientSecret(e.target.value)}
+                        placeholder="Client Secret (opcional — gerido pelo servidor)"
+                        className="rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-xs text-white"
+                      />
+                    </div>
+                  )}
+                </form>
+              ) : (
+                <form onSubmit={handleLocalSyncAuth} className="space-y-2.5">
+                  <div className="flex gap-2 text-[11px]">
+                    <button
+                      type="button"
+                      onClick={() => setLocalIsRegister(false)}
+                      className={`px-3 py-1 rounded-lg border ${
+                        !localIsRegister
+                          ? "border-indigo-500/60 bg-indigo-500/15 text-indigo-200"
+                          : "border-slate-800 text-slate-400"
+                      }`}
+                    >
+                      Já tenho conta
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setLocalIsRegister(true)}
+                      className={`px-3 py-1 rounded-lg border ${
+                        localIsRegister
+                          ? "border-indigo-500/60 bg-indigo-500/15 text-indigo-200"
+                          : "border-slate-800 text-slate-400"
+                      }`}
+                    >
+                      Criar conta no servidor
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <input
+                      value={localUsername}
+                      onChange={(e) => setLocalUsername(e.target.value)}
+                      placeholder="Nome de utilizador"
+                      className="rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-xs text-white"
+                      required
+                    />
+                    <input
+                      type="password"
+                      value={localPassword}
+                      onChange={(e) => setLocalPassword(e.target.value)}
+                      placeholder="Password da conta"
+                      className="rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-xs text-white"
+                      required
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={oauthPending}
+                    className="rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 px-4 py-2 text-xs font-medium text-white"
+                  >
+                    {oauthPending
+                      ? "A autenticar..."
+                      : localIsRegister
+                        ? "Criar Conta e Ligar"
+                        : "Entrar com Conta Local"}
+                  </button>
+                </form>
               )}
-            </>
+
+              <div className="pt-1 flex justify-end">
+                <button
+                  type="button"
+                  onClick={handleReturnToLogin}
+                  className="text-[11px] text-slate-400 hover:text-white underline"
+                >
+                  Abrir ecrã inicial de Login / Registo
+                </button>
+              </div>
+            </div>
           )}
-        </form>
+        </div>
 
         {syncCfg?.is_authenticated && (
           <div className="space-y-3">
             <div className="flex flex-wrap gap-2">
               <button
+                onClick={onOpenSyncPreview}
+                className="flex items-center gap-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 px-4 py-2 text-xs font-medium text-white"
+              >
+                <ShieldCheck className="w-3.5 h-3.5" />
+                {t.syncPreview}
+              </button>
+              <button
                 onClick={handleSyncNow}
                 disabled={syncing}
-                className="flex items-center gap-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 px-4 py-2 text-xs font-medium text-white"
+                className="flex items-center gap-2 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-50 px-4 py-2 text-xs font-medium text-white"
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${syncing ? "animate-spin" : ""}`} />
                 {syncing ? "A sincronizar..." : t.syncNow}
+              </button>
+              <button
+                onClick={openCheckpoints}
+                className="flex items-center gap-2 rounded-xl bg-slate-800 hover:bg-slate-700 px-3 py-2 text-xs font-medium text-white"
+              >
+                <History className="w-3.5 h-3.5" />
+                Pontos de Restauro Locais
               </button>
               <button
                 onClick={handleRunServerBackup}
@@ -1079,6 +1310,62 @@ export default function SettingsView({
                     <span className="text-[11px] text-slate-500 shrink-0">
                       {new Date(l.created_at).toLocaleString(locale)}
                     </span>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+      {/* Local Checkpoints Modal */}
+      {checkpoints && (
+        <div className="fixed inset-0 bg-black/75 flex items-center justify-center p-4 z-50">
+          <div className="max-w-lg w-full max-h-[85vh] flex flex-col rounded-2xl border border-slate-800 bg-slate-900 shadow-2xl">
+            <div className="p-5 border-b border-slate-800 flex items-center justify-between">
+              <div className="flex items-center gap-2 text-white font-semibold">
+                <History className="w-5 h-5 text-indigo-400" />
+                <h3>Pontos de Restauro Locais Encriptados</h3>
+              </div>
+              <button onClick={() => setCheckpoints(null)} className="text-slate-400 hover:text-white">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <div className="p-5 overflow-y-auto space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-[11px] text-slate-400">
+                  Snapshots criados automaticamente antes de receber alterações do servidor.
+                </p>
+                <button
+                  onClick={handleCreateCheckpoint}
+                  className="shrink-0 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-xs font-medium text-white"
+                >
+                  + Criar Agora
+                </button>
+              </div>
+              {checkpoints.length === 0 ? (
+                <p className="text-xs text-slate-500 py-4 text-center">
+                  Ainda não existem pontos de restauro guardados neste dispositivo.
+                </p>
+              ) : (
+                checkpoints.map((cp) => (
+                  <div
+                    key={cp.id}
+                    className="rounded-xl border border-slate-800 bg-slate-950/60 px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs"
+                  >
+                    <div>
+                      <div className="font-medium text-white">{cp.reason}</div>
+                      <div className="text-[11px] text-slate-400">
+                        {new Date(cp.created_at).toLocaleString(locale)} •{" "}
+                        {Math.max(1, Math.round(cp.size_bytes / 1024))} KB
+                      </div>
+                    </div>
+                    <button
+                      onClick={() => handleRestoreCheckpoint(cp.id)}
+                      disabled={restoringCheckpointId === cp.id}
+                      className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 disabled:opacity-50 text-white font-medium"
+                    >
+                      {restoringCheckpointId === cp.id ? "..." : t.restore}
+                    </button>
                   </div>
                 ))
               )}

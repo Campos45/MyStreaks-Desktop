@@ -71,6 +71,29 @@ export interface ImportSummary {
   diary_entries: number;
 }
 
+export interface VaultStatus {
+  is_initialized: boolean;
+  is_unlocked: boolean;
+  needs_welcome: boolean;
+  is_authenticated: boolean;
+  auth_email: string | null;
+  server_url: string | null;
+}
+
+export interface BootstrapAuthDto {
+  server_url: string;
+  google_client_id: string;
+  email: string;
+  auth_type: "google" | "local";
+  has_remote_bundle: boolean;
+}
+
+export interface PublicAuthConfig {
+  googleClientId: string;
+  desktopClientId: string;
+  localRegistrationEnabled: boolean;
+}
+
 export interface SyncConfigDto {
   server_url: string;
   google_client_id: string;
@@ -78,6 +101,7 @@ export interface SyncConfigDto {
   last_revision: number;
   is_authenticated: boolean;
   key_bundle_conflict: boolean;
+  auth_type?: string;
 }
 
 export interface DeviceDto {
@@ -95,9 +119,46 @@ export interface TrashItemDto {
 }
 
 export interface SyncStatusEvent {
-  state: "ok" | "offline" | "error";
+  state: "ok" | "offline" | "error" | "warning";
   message: string;
   timestamp: number;
+}
+
+export interface SyncPreviewItemDto {
+  entity_type: string;
+  sync_id: string;
+  label: string;
+  action: "pull_new" | "pull_update" | "pull_delete" | "conflict" | "older_remote" | "push_local" | string;
+  updated_at: number;
+  local_updated_at: number | null;
+  deleted_at: number | null;
+  is_older_than_local: boolean;
+  summary: string;
+}
+
+export interface SyncPreviewDto {
+  server_latest_revision: number;
+  local_revision: number;
+  last_sync_at: number | null;
+  last_sync_device: string | null;
+  server_active_records: number;
+  server_deleted_records: number;
+  local_active_records: number;
+  push_count: number;
+  pull_new_count: number;
+  pull_update_count: number;
+  pull_delete_count: number;
+  conflict_count: number;
+  remote_older_count: number;
+  risk_warnings: string[];
+  items: SyncPreviewItemDto[];
+}
+
+export interface LocalCheckpointDto {
+  id: string;
+  created_at: number;
+  reason: string;
+  size_bytes: number;
 }
 
 export interface SyncResultDto {

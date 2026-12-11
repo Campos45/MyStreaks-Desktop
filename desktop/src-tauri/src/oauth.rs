@@ -118,45 +118,64 @@ pub fn run_google_loopback_pkce_code(client_id: &str) -> Result<OAuthCodeResult,
     open_browser(auth_url.as_str())?;
 
     let deadline = Instant::now() + Duration::from_secs(120);
-    let mut stream = loop {
-        match listener.accept() {
-            Ok((s, _)) => break s,
-            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                if Instant::now() > deadline {
-                    return Err("Tempo limite de 2 minutos excedido para login Google.".into());
+    let mut attempts = 0usize;
+    let (code, state) = loop {
+        if attempts >= 8 {
+            return Err("Callback OAuth não recebido.".into());
+        }
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((s, _)) => break s,
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if Instant::now() > deadline {
+                        return Err("Tempo limite de 2 minutos excedido para login Google.".into());
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
                 }
-                std::thread::sleep(Duration::from_millis(100));
+                Err(e) => return Err(format!("Erro no servidor loopback OAuth: {e}")),
             }
-            Err(e) => return Err(format!("Erro no servidor loopback OAuth: {e}")),
+        };
+
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut buf = [0u8; 4096];
+        let n = stream.read(&mut buf).unwrap_or(0);
+        if n == 0 {
+            attempts += 1;
+            continue;
         }
+        let req_str = String::from_utf8_lossy(&buf[..n]);
+        let first_line = req_str.lines().next().unwrap_or("");
+        let path = first_line.split_whitespace().nth(1).unwrap_or("");
+
+        if !path.starts_with("/callback") {
+            let not_found =
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = stream.write_all(not_found.as_bytes());
+            let _ = stream.flush();
+            attempts += 1;
+            continue;
+        }
+
+        let result = parse_callback_query(&req_str);
+        let html = match &result {
+            Ok((_, state)) if state == &expected_state => {
+                "<html><body style='font-family:sans-serif;text-align:center;padding:40px;background:#0f172a;color:#f8fafc'><h2>Login concluído com sucesso!</h2><p>Podes fechar este separador e voltar ao MyStreaks Desktop.</p></body></html>"
+            }
+            _ => {
+                "<html><body style='font-family:sans-serif;text-align:center;padding:40px;background:#0f172a;color:#fca5a5'><h2>Erro na autenticação</h2><p>Podes fechar este separador e tentar novamente.</p></body></html>"
+            }
+        };
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            html.len(),
+            html
+        );
+        let _ = stream.write_all(response.as_bytes());
+        let _ = stream.flush();
+
+        break result?;
     };
-
-    let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let mut buf = [0u8; 4096];
-    let n = stream
-        .read(&mut buf)
-        .map_err(|e| format!("Erro ao ler callback OAuth: {e}"))?;
-    let req_str = String::from_utf8_lossy(&buf[..n]);
-
-    let result = parse_callback_query(&req_str);
-    let html = match &result {
-        Ok((_, state)) if state == &expected_state => {
-            "<html><body style='font-family:sans-serif;text-align:center;padding:40px;background:#0f172a;color:#f8fafc'><h2>Login concluído com sucesso!</h2><p>Podes fechar este separador e voltar ao MyStreaks Desktop.</p></body></html>"
-        }
-        _ => {
-            "<html><body style='font-family:sans-serif;text-align:center;padding:40px;background:#0f172a;color:#fca5a5'><h2>Erro na autenticação</h2><p>Podes fechar este separador e tentar novamente.</p></body></html>"
-        }
-    };
-    let response = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-        html.len(),
-        html
-    );
-    let _ = stream.write_all(response.as_bytes());
-    let _ = stream.flush();
-
-    let (code, state) = result?;
     if state != expected_state {
         return Err("Falha de segurança: OAuth state inválido.".into());
     }

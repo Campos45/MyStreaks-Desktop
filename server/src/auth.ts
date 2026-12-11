@@ -21,6 +21,7 @@ export function getPublicAuthConfig(): {
   desktopClientId: string;
   androidClientId: string;
   hasClientSecret: boolean;
+  localRegistrationEnabled: boolean;
 } {
   const webId = (process.env.GOOGLE_CLIENT_ID || "").trim();
   const desktopId = (process.env.GOOGLE_DESKTOP_CLIENT_ID || webId).trim();
@@ -29,12 +30,40 @@ export function getPublicAuthConfig(): {
     (process.env.GOOGLE_CLIENT_SECRET || "").trim() ||
       (process.env.GOOGLE_DESKTOP_CLIENT_SECRET || "").trim()
   );
+  const localRegistrationEnabled = process.env.ALLOW_LOCAL_REGISTRATION !== "false";
   return {
     googleClientId: webId,
     desktopClientId: desktopId,
     androidClientId: androidId,
     hasClientSecret: hasSecret,
+    localRegistrationEnabled,
   };
+}
+
+function hashPassword(password: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const salt = crypto.randomBytes(16).toString("hex");
+    crypto.scrypt(password, salt, 64, (err, derivedKey) => {
+      if (err) reject(err);
+      else resolve(`${salt}:${derivedKey.toString("hex")}`);
+    });
+  });
+}
+
+function verifyPassword(password: string, storedHash: string): Promise<boolean> {
+  return new Promise((resolve, reject) => {
+    const [salt, keyHex] = storedHash.split(":");
+    if (!salt || !keyHex) {
+      resolve(false);
+      return;
+    }
+    const keyBuf = Buffer.from(keyHex, "hex");
+    crypto.scrypt(password, salt, 64, (err, derivedKey) => {
+      if (err) reject(err);
+      else if (derivedKey.length !== keyBuf.length) resolve(false);
+      else resolve(crypto.timingSafeEqual(derivedKey, keyBuf));
+    });
+  });
 }
 
 function getJwtSecret(): string {
@@ -60,6 +89,102 @@ function hashToken(token: string): string {
 export interface AuthPayload {
   sub: string;
   email: string;
+  authType?: "google" | "local";
+  deviceName?: string;
+}
+
+async function issueTokensForUser(
+  userId: string,
+  identifier: string,
+  authType: "google" | "local",
+  deviceName: string
+): Promise<{ accessToken: string; refreshToken: string; userId: string; email: string }> {
+  const now = Date.now();
+  const cleanDevice = device_nameOrDefault(deviceName);
+  const accessToken = jwt.sign(
+    { sub: userId, email: identifier, authType, deviceName: cleanDevice } satisfies AuthPayload,
+    getJwtSecret(),
+    { expiresIn: "15m" }
+  );
+
+  const refreshToken = crypto.randomBytes(48).toString("hex");
+  const expiresAt = now + 30 * 24 * 60 * 60 * 1000;
+  await pool.query(
+    "INSERT INTO refresh_tokens (id, user_id, device_name, token_hash, expires_at, created_at) VALUES ($1, $2, $3, $4, $5, $6)",
+    [crypto.randomUUID(), userId, cleanDevice, hashToken(refreshToken), expiresAt, now]
+  );
+
+  return { accessToken, refreshToken, userId, email: identifier };
+}
+
+export async function registerLocalUser(
+  username: string,
+  password: string,
+  deviceName: string
+): Promise<{ accessToken: string; refreshToken: string; userId: string; email: string }> {
+  if (process.env.ALLOW_LOCAL_REGISTRATION === "false") {
+    throw new Error("Registo local desativado pelo administrador deste servidor.");
+  }
+  const cleanUser = username.trim().toLowerCase();
+  if (!/^[a-z0-9._@-]{3,48}$/.test(cleanUser)) {
+    throw new Error("Nome de utilizador inválido (3-48 caracteres: letras, números, . _ @ -).");
+  }
+  if (!password || password.length < 8) {
+    throw new Error("A palavra-passe da conta deve ter pelo menos 8 caracteres.");
+  }
+
+  const existing = await pool.query<{ id: string }>(
+    "SELECT id FROM users WHERE LOWER(username) = $1 OR LOWER(email) = $1",
+    [cleanUser]
+  );
+  if (existing.rows.length > 0) {
+    throw new Error("Já existe uma conta registada com esse utilizador.");
+  }
+
+  const userId = crypto.randomUUID();
+  const pwHash = await hashPassword(password);
+  const now = Date.now();
+  await pool.query(
+    `INSERT INTO users (id, email, username, password_hash, auth_type, created_at)
+     VALUES ($1, $2, $3, $4, 'local', $5)`,
+    [userId, cleanUser, cleanUser, pwHash, now]
+  );
+
+  return issueTokensForUser(userId, cleanUser, "local", deviceName);
+}
+
+export async function loginLocalUser(
+  username: string,
+  password: string,
+  deviceName: string
+): Promise<{ accessToken: string; refreshToken: string; userId: string; email: string }> {
+  const cleanUser = username.trim().toLowerCase();
+  if (!cleanUser || !password) {
+    throw new Error("Utilizador e palavra-passe obrigatórios.");
+  }
+  const res = await pool.query<{
+    id: string;
+    email: string | null;
+    username: string | null;
+    password_hash: string | null;
+    auth_type: string;
+  }>(
+    `SELECT id, email, username, password_hash, auth_type
+     FROM users
+     WHERE (LOWER(username) = $1 OR LOWER(email) = $1) AND auth_type = 'local'
+     LIMIT 1`,
+    [cleanUser]
+  );
+  const row = res.rows[0];
+  if (!row || !row.password_hash) {
+    throw new Error("Credenciais inválidas.");
+  }
+  const ok = await verifyPassword(password, row.password_hash);
+  if (!ok) {
+    throw new Error("Credenciais inválidas.");
+  }
+  const identifier = row.username || row.email || cleanUser;
+  return issueTokensForUser(row.id, identifier, "local", deviceName);
 }
 
 export async function verifyGoogleAndIssueTokens(
@@ -102,18 +227,7 @@ export async function verifyGoogleAndIssueTokens(
     );
   }
 
-  const accessToken = jwt.sign({ sub: userId, email } satisfies AuthPayload, getJwtSecret(), {
-    expiresIn: "15m",
-  });
-
-  const refreshToken = crypto.randomBytes(48).toString("hex");
-  const expiresAt = now + 30 * 24 * 60 * 60 * 1000;
-  await pool.query(
-    "INSERT INTO refresh_tokens (id, user_id, device_name, token_hash, expires_at, created_at) VALUES ($1, $2, $3, $4, $5, $6)",
-    [crypto.randomUUID(), userId, device_nameOrDefault(deviceName), hashToken(refreshToken), expiresAt, now]
-  );
-
-  return { accessToken, refreshToken, userId, email };
+  return issueTokensForUser(userId, email, "google", deviceName);
 }
 
 export async function exchangeGoogleCodeAndIssueTokens(
@@ -215,12 +329,14 @@ export async function rotateRefreshToken(
     const res = await client.query<{
       id: string;
       user_id: string;
-      email: string;
+      email: string | null;
+      username: string | null;
+      auth_type: string;
       device_name: string;
       expires_at: string;
       revoked_at: string | null;
     }>(
-      `SELECT rt.id, rt.user_id, u.email, rt.device_name, rt.expires_at, rt.revoked_at
+      `SELECT rt.id, rt.user_id, u.email, u.username, u.auth_type, rt.device_name, rt.expires_at, rt.revoked_at
        FROM refresh_tokens rt
        JOIN users u ON u.id = rt.user_id
        WHERE rt.token_hash = $1
@@ -234,11 +350,15 @@ export async function rotateRefreshToken(
     }
 
     const row = res.rows[0];
-    const allowed = getAllowedEmails();
-    if (!allowed.has(row.email.toLowerCase())) {
-      await client.query("DELETE FROM refresh_tokens WHERE user_id = $1", [row.user_id]);
-      await client.query("COMMIT");
-      throw new Error("Conta Google removida da allowlist deste servidor.");
+    const identifier = row.email || row.username || "";
+    const authType: "google" | "local" = row.auth_type === "local" ? "local" : "google";
+    if (authType === "google") {
+      const allowed = getAllowedEmails();
+      if (!allowed.has(identifier.toLowerCase())) {
+        await client.query("DELETE FROM refresh_tokens WHERE user_id = $1", [row.user_id]);
+        await client.query("COMMIT");
+        throw new Error("Conta Google removida da allowlist deste servidor.");
+      }
     }
 
     if (Number(row.expires_at) < now) {
@@ -263,7 +383,7 @@ export async function rotateRefreshToken(
     }
 
     const accessToken = jwt.sign(
-      { sub: row.user_id, email: row.email } satisfies AuthPayload,
+      { sub: row.user_id, email: identifier, authType, deviceName: row.device_name } satisfies AuthPayload,
       getJwtSecret(),
       { expiresIn: "15m" }
     );
@@ -276,7 +396,7 @@ export async function rotateRefreshToken(
     );
 
     await client.query("COMMIT");
-    return { accessToken, refreshToken: newRefresh, userId: row.user_id, email: row.email };
+    return { accessToken, refreshToken: newRefresh, userId: row.user_id, email: identifier };
   } catch (err) {
     await client.query("ROLLBACK").catch(() => {});
     throw err;
@@ -355,10 +475,12 @@ export async function requireAuth(
   const token = authHeader.slice("Bearer ".length).trim();
   try {
     const decoded = jwt.verify(token, getJwtSecret()) as AuthPayload;
-    const allowed = getAllowedEmails();
-    if (!decoded.email || !allowed.has(decoded.email.toLowerCase())) {
-      reply.code(403).send({ error: "Conta Google não autorizada na allowlist." });
-      return;
+    if (decoded.authType !== "local") {
+      const allowed = getAllowedEmails();
+      if (!decoded.email || !allowed.has(decoded.email.toLowerCase())) {
+        reply.code(403).send({ error: "Conta Google não autorizada na allowlist." });
+        return;
+      }
     }
     (request as FastifyRequest & { user: AuthPayload }).user = decoded;
   } catch {

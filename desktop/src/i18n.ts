@@ -35,6 +35,8 @@ export interface TranslationDict {
   synced: string;
   offline: string;
   syncError: string;
+  syncWarning: string;
+  syncPreview: string;
   save: string;
   cancel: string;
   edit: string;
@@ -82,6 +84,8 @@ export const TRANSLATIONS: Record<LangCode, TranslationDict> = {
     synced: "Sincronizado",
     offline: "Offline",
     syncError: "Erro sync",
+    syncWarning: "Rever sync",
+    syncPreview: "Pré-visualizar & Sincronizar",
     save: "Guardar",
     cancel: "Cancelar",
     edit: "Editar",
@@ -128,6 +132,8 @@ export const TRANSLATIONS: Record<LangCode, TranslationDict> = {
     synced: "Synced",
     offline: "Offline",
     syncError: "Sync error",
+    syncWarning: "Review sync",
+    syncPreview: "Preview & Sync",
     save: "Save",
     cancel: "Cancel",
     edit: "Edit",
@@ -174,6 +180,8 @@ export const TRANSLATIONS: Record<LangCode, TranslationDict> = {
     synced: "Sincronizado",
     offline: "Sin conexión",
     syncError: "Error sync",
+    syncWarning: "Revisar sync",
+    syncPreview: "Previsualizar y Sincronizar",
     save: "Guardar",
     cancel: "Cancelar",
     edit: "Editar",
@@ -220,6 +228,8 @@ export const TRANSLATIONS: Record<LangCode, TranslationDict> = {
     synced: "Sincronizzato",
     offline: "Offline",
     syncError: "Errore sync",
+    syncWarning: "Rivedi sync",
+    syncPreview: "Anteprima e Sincronizza",
     save: "Salva",
     cancel: "Annulla",
     edit: "Modifica",
@@ -266,6 +276,8 @@ export const TRANSLATIONS: Record<LangCode, TranslationDict> = {
     synced: "Synchronisiert",
     offline: "Offline",
     syncError: "Sync-Fehler",
+    syncWarning: "Sync prüfen",
+    syncPreview: "Vorschau & Sync",
     save: "Speichern",
     cancel: "Abbrechen",
     edit: "Bearbeiten",
@@ -312,6 +324,8 @@ export const TRANSLATIONS: Record<LangCode, TranslationDict> = {
     synced: "Eşitlendi",
     offline: "Çevrimdışı",
     syncError: "Eşitleme hatası",
+    syncWarning: "Eşitlemeyi incele",
+    syncPreview: "Önizle ve Eşitle",
     save: "Kaydet",
     cancel: "İptal",
     edit: "Düzenle",

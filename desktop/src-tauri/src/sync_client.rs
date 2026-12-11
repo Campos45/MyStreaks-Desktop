@@ -26,13 +26,54 @@ pub struct SyncConfigDto {
     pub last_revision: i64,
     pub is_authenticated: bool,
     pub key_bundle_conflict: bool,
+    pub auth_type: String,
 }
 
 #[derive(Serialize, Clone)]
 pub struct SyncStatusEvent {
-    pub state: String, // "ok" | "offline" | "error"
+    pub state: String, // "ok" | "offline" | "error" | "warning"
     pub message: String,
     pub timestamp: i64,
+}
+
+#[derive(Serialize, Clone)]
+pub struct SyncPreviewItemDto {
+    pub entity_type: String,
+    pub sync_id: String,
+    pub label: String,
+    pub action: String, // "pull_new" | "pull_update" | "pull_delete" | "conflict" | "older_remote" | "push_local"
+    pub updated_at: i64,
+    pub local_updated_at: Option<i64>,
+    pub deleted_at: Option<i64>,
+    pub is_older_than_local: bool,
+    pub summary: String,
+}
+
+#[derive(Serialize, Clone)]
+pub struct SyncPreviewDto {
+    pub server_latest_revision: i64,
+    pub local_revision: i64,
+    pub last_sync_at: Option<i64>,
+    pub last_sync_device: Option<String>,
+    pub server_active_records: i64,
+    pub server_deleted_records: i64,
+    pub local_active_records: i64,
+    pub push_count: usize,
+    pub pull_new_count: usize,
+    pub pull_update_count: usize,
+    pub pull_delete_count: usize,
+    pub conflict_count: usize,
+    pub remote_older_count: usize,
+    pub risk_warnings: Vec<String>,
+    pub items: Vec<SyncPreviewItemDto>,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct LocalCheckpointDto {
+    pub id: String,
+    pub created_at: i64,
+    pub reason: String,
+    pub size_bytes: u64,
 }
 
 #[derive(Serialize, Clone)]
@@ -203,7 +244,7 @@ struct PullItem {
     deleted_at: Option<i64>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct AuthResponse {
     pub access_token: String,
@@ -211,16 +252,53 @@ pub struct AuthResponse {
     pub email: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct PublicAuthConfig {
     pub google_client_id: String,
     pub desktop_client_id: String,
+    #[serde(default)]
+    pub local_registration_enabled: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncSummaryResp {
+    pub latest_revision: i64,
+    pub last_sync_at: Option<i64>,
+    pub last_sync_device: Option<String>,
+    #[allow(dead_code)]
+    pub total_records: i64,
+    pub active_records: i64,
+    pub deleted_records: i64,
+}
+
+#[derive(Clone)]
+pub struct PendingAuthSession {
+    pub server_url: String,
+    pub google_client_id: String,
+    pub auth_type: String, // "google" | "local"
+    pub device_name: String,
+    pub auth: AuthResponse,
+    pub remote_bundle: Option<VaultConfig>,
 }
 
 #[derive(Deserialize)]
 struct BackupStatusResp {
     slots: Vec<BackupSlotDto>,
+}
+
+pub fn normalize_server_url(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        trimmed.to_string()
+    } else {
+        format!("http://{trimmed}")
+    }
 }
 
 fn get_meta(conn: &Connection, key: &str) -> Option<String> {
@@ -242,6 +320,24 @@ fn set_meta(conn: &Connection, key: &str, value: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn save_auth_session_meta(
+    conn: &Connection,
+    base: &str,
+    auth: &AuthResponse,
+    auth_type: &str,
+    device_name: &str,
+) -> Result<(), String> {
+    set_meta(conn, "server_url", base)?;
+    set_meta(conn, "access_token", &auth.access_token)?;
+    set_meta(conn, "refresh_token", &auth.refresh_token)?;
+    set_meta(conn, "email", &auth.email)?;
+    set_meta(conn, "auth_type", auth_type)?;
+    if !device_name.trim().is_empty() {
+        set_meta(conn, "device_name", device_name.trim())?;
+    }
+    Ok(())
+}
+
 pub fn get_sync_config(conn: &Connection) -> SyncConfigDto {
     let server_url = get_meta(conn, "server_url").unwrap_or_default();
     let google_client_id = get_meta(conn, "google_client_id").unwrap_or_default();
@@ -251,6 +347,7 @@ pub fn get_sync_config(conn: &Connection) -> SyncConfigDto {
         .unwrap_or(0);
     let is_authenticated = get_meta(conn, "refresh_token").is_some();
     let key_bundle_conflict = get_meta(conn, "key_bundle_conflict").as_deref() == Some("1");
+    let auth_type = get_meta(conn, "auth_type").unwrap_or_else(|| "google".into());
     SyncConfigDto {
         server_url,
         google_client_id,
@@ -258,12 +355,13 @@ pub fn get_sync_config(conn: &Connection) -> SyncConfigDto {
         last_revision,
         is_authenticated,
         key_bundle_conflict,
+        auth_type,
     }
 }
 
 pub fn save_server_url(conn: &Connection, server_url: &str) -> Result<(), String> {
-    let normalized = server_url.trim().trim_end_matches('/');
-    set_meta(conn, "server_url", normalized)
+    let normalized = normalize_server_url(server_url);
+    set_meta(conn, "server_url", &normalized)
 }
 
 pub fn save_oauth_client_id(conn: &Connection, client_id: &str) -> Result<(), String> {
@@ -286,11 +384,27 @@ pub fn logout_sync(conn: &Connection) -> Result<(), String> {
         }
     }
     conn.execute(
-        "DELETE FROM sync_meta WHERE key IN ('access_token', 'refresh_token', 'email', 'key_bundle_conflict')",
+        "DELETE FROM sync_meta WHERE key IN ('access_token', 'refresh_token', 'email', 'key_bundle_conflict', 'auth_type')",
         [],
     )
     .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+pub fn get_public_auth_config(server_url: &str) -> Result<PublicAuthConfig, String> {
+    let base = normalize_server_url(server_url);
+    if base.is_empty() {
+        return Err("URL do servidor não configurado.".into());
+    }
+    let client = http_client()?;
+    let resp = client
+        .get(format!("{base}/auth/config"))
+        .send()
+        .map_err(|e| format!("Erro ao contactar o servidor ({base}): {e}"))?;
+    if !resp.status().is_success() {
+        return Err("Servidor não devolveu configuração (/auth/config).".into());
+    }
+    resp.json::<PublicAuthConfig>().map_err(|e| e.to_string())
 }
 
 pub fn resolve_desktop_client_id(
@@ -300,16 +414,7 @@ pub fn resolve_desktop_client_id(
     if let Some(cid) = override_client_id.map(str::trim).filter(|s| !s.is_empty()) {
         return Ok(cid.to_string());
     }
-    let base = server_url.trim().trim_end_matches('/');
-    let client = http_client()?;
-    let resp = client
-        .get(format!("{base}/auth/config"))
-        .send()
-        .map_err(|e| format!("Erro ao obter configuração OAuth do servidor: {e}"))?;
-    if !resp.status().is_success() {
-        return Err("Servidor não devolveu configuração OAuth (/auth/config).".into());
-    }
-    let cfg: PublicAuthConfig = resp.json().map_err(|e| e.to_string())?;
+    let cfg = get_public_auth_config(server_url)?;
     let resolved = if !cfg.desktop_client_id.trim().is_empty() {
         cfg.desktop_client_id.trim().to_string()
     } else {
@@ -321,39 +426,114 @@ pub fn resolve_desktop_client_id(
     Ok(resolved)
 }
 
+fn fetch_optional_key_bundle(base: &str, access_token: &str) -> Result<Option<VaultConfig>, String> {
+    let client = http_client()?;
+    let resp = client
+        .get(format!("{base}/auth/key-bundle"))
+        .bearer_auth(access_token)
+        .send()
+        .map_err(|e| format!("Erro ao verificar key-bundle do servidor: {e}"))?;
+    if resp.status().as_u16() == 404 {
+        return Ok(None);
+    }
+    if !resp.status().is_success() {
+        return Err(format!(
+            "Falha ao obter key-bundle do servidor ({})",
+            resp.status()
+        ));
+    }
+    let bundle: VaultConfig = resp.json().map_err(|e| e.to_string())?;
+    Ok(Some(bundle))
+}
+
+fn post_google_code_auth(
+    base: &str,
+    code: &str,
+    code_verifier: &str,
+    redirect_uri: &str,
+    client_id: Option<&str>,
+    device_name: &str,
+) -> Result<AuthResponse, String> {
+    let client = http_client()?;
+    let mut body = serde_json::json!({
+        "code": code.trim(),
+        "codeVerifier": code_verifier.trim(),
+        "redirectUri": redirect_uri.trim(),
+        "deviceName": device_name
+    });
+    if let Some(cid) = client_id.map(str::trim).filter(|s| !s.is_empty()) {
+        body["clientId"] = Value::String(cid.to_string());
+    }
+    let resp = client
+        .post(format!("{base}/auth/google-code"))
+        .json(&body)
+        .send()
+        .map_err(|e| format!("Erro de ligação ao servidor: {e}"))?;
+    if !resp.status().is_success() {
+        let txt = resp.text().unwrap_or_default();
+        return Err(format!("Falha na autenticação: {txt}"));
+    }
+    resp.json::<AuthResponse>().map_err(|e| e.to_string())
+}
+
+fn post_google_token_auth(
+    base: &str,
+    id_token: &str,
+    device_name: &str,
+) -> Result<AuthResponse, String> {
+    let client = http_client()?;
+    let resp = client
+        .post(format!("{base}/auth/google"))
+        .json(&serde_json::json!({
+            "idToken": id_token.trim(),
+            "deviceName": device_name
+        }))
+        .send()
+        .map_err(|e| format!("Erro de ligação ao servidor: {e}"))?;
+    if !resp.status().is_success() {
+        let txt = resp.text().unwrap_or_default();
+        return Err(format!("Falha na autenticação: {txt}"));
+    }
+    resp.json::<AuthResponse>().map_err(|e| e.to_string())
+}
+
+fn post_local_auth(
+    base: &str,
+    username: &str,
+    password: &str,
+    is_register: bool,
+    device_name: &str,
+) -> Result<AuthResponse, String> {
+    let endpoint = if is_register { "/auth/register" } else { "/auth/login" };
+    let client = http_client()?;
+    let resp = client
+        .post(format!("{base}{endpoint}"))
+        .json(&serde_json::json!({
+            "username": username.trim(),
+            "password": password,
+            "deviceName": device_name
+        }))
+        .send()
+        .map_err(|e| format!("Erro de ligação ao servidor: {e}"))?;
+    if !resp.status().is_success() {
+        let txt = resp.text().unwrap_or_default();
+        return Err(format!("Falha na autenticação local: {txt}"));
+    }
+    resp.json::<AuthResponse>().map_err(|e| e.to_string())
+}
+
 pub fn auth_with_google_code(
     conn: &Connection,
     server_url: &str,
     code: &str,
     code_verifier: &str,
     redirect_uri: &str,
+    client_id: Option<&str>,
     device_name: &str,
 ) -> Result<SyncConfigDto, String> {
-    let base = server_url.trim().trim_end_matches('/');
-    set_meta(conn, "server_url", base)?;
-
-    let client = http_client()?;
-    let resp = client
-        .post(format!("{base}/auth/google-code"))
-        .json(&serde_json::json!({
-            "code": code.trim(),
-            "codeVerifier": code_verifier.trim(),
-            "redirectUri": redirect_uri.trim(),
-            "deviceName": device_name
-        }))
-        .send()
-        .map_err(|e| format!("Erro de ligação ao servidor Tailscale: {e}"))?;
-
-    if !resp.status().is_success() {
-        let txt = resp.text().unwrap_or_default();
-        return Err(format!("Falha na autenticação: {txt}"));
-    }
-
-    let auth: AuthResponse = resp.json().map_err(|e| e.to_string())?;
-    set_meta(conn, "access_token", &auth.access_token)?;
-    set_meta(conn, "refresh_token", &auth.refresh_token)?;
-    set_meta(conn, "email", &auth.email)?;
-
+    let base = normalize_server_url(server_url);
+    let auth = post_google_code_auth(&base, code, code_verifier, redirect_uri, client_id, device_name)?;
+    save_auth_session_meta(conn, &base, &auth, "google", device_name)?;
     Ok(get_sync_config(conn))
 }
 
@@ -363,30 +543,77 @@ pub fn auth_with_google_token(
     id_token: &str,
     device_name: &str,
 ) -> Result<SyncConfigDto, String> {
-    let base = server_url.trim().trim_end_matches('/');
-    set_meta(conn, "server_url", base)?;
-
-    let client = http_client()?;
-    let resp = client
-        .post(format!("{base}/auth/google"))
-        .json(&serde_json::json!({
-            "idToken": id_token.trim(),
-            "deviceName": device_name
-        }))
-        .send()
-        .map_err(|e| format!("Erro de ligação ao servidor Tailscale: {e}"))?;
-
-    if !resp.status().is_success() {
-        let txt = resp.text().unwrap_or_default();
-        return Err(format!("Falha na autenticação: {txt}"));
-    }
-
-    let auth: AuthResponse = resp.json().map_err(|e| e.to_string())?;
-    set_meta(conn, "access_token", &auth.access_token)?;
-    set_meta(conn, "refresh_token", &auth.refresh_token)?;
-    set_meta(conn, "email", &auth.email)?;
-
+    let base = normalize_server_url(server_url);
+    let auth = post_google_token_auth(&base, id_token, device_name)?;
+    save_auth_session_meta(conn, &base, &auth, "google", device_name)?;
     Ok(get_sync_config(conn))
+}
+
+pub fn bootstrap_auth_google_code(
+    server_url: &str,
+    google_client_id: &str,
+    code: &str,
+    code_verifier: &str,
+    redirect_uri: &str,
+    device_name: &str,
+) -> Result<PendingAuthSession, String> {
+    let base = normalize_server_url(server_url);
+    let auth = post_google_code_auth(
+        &base,
+        code,
+        code_verifier,
+        redirect_uri,
+        Some(google_client_id),
+        device_name,
+    )?;
+    let remote_bundle = fetch_optional_key_bundle(&base, &auth.access_token)?;
+    Ok(PendingAuthSession {
+        server_url: base,
+        google_client_id: google_client_id.trim().to_string(),
+        auth_type: "google".into(),
+        device_name: device_name.trim().to_string(),
+        auth,
+        remote_bundle,
+    })
+}
+
+pub fn bootstrap_auth_google_token(
+    server_url: &str,
+    google_client_id: &str,
+    id_token: &str,
+    device_name: &str,
+) -> Result<PendingAuthSession, String> {
+    let base = normalize_server_url(server_url);
+    let auth = post_google_token_auth(&base, id_token, device_name)?;
+    let remote_bundle = fetch_optional_key_bundle(&base, &auth.access_token)?;
+    Ok(PendingAuthSession {
+        server_url: base,
+        google_client_id: google_client_id.trim().to_string(),
+        auth_type: "google".into(),
+        device_name: device_name.trim().to_string(),
+        auth,
+        remote_bundle,
+    })
+}
+
+pub fn bootstrap_auth_local(
+    server_url: &str,
+    username: &str,
+    password: &str,
+    is_register: bool,
+    device_name: &str,
+) -> Result<PendingAuthSession, String> {
+    let base = normalize_server_url(server_url);
+    let auth = post_local_auth(&base, username, password, is_register, device_name)?;
+    let remote_bundle = fetch_optional_key_bundle(&base, &auth.access_token)?;
+    Ok(PendingAuthSession {
+        server_url: base,
+        google_client_id: String::new(),
+        auth_type: "local".into(),
+        device_name: device_name.trim().to_string(),
+        auth,
+        remote_bundle,
+    })
 }
 
 /// Uploads local key-bundle ONLY if server has none or matches local; otherwise marks key_bundle_conflict = 1.
@@ -542,36 +769,13 @@ pub fn authenticate_code_and_fetch_bundle(
     code: &str,
     code_verifier: &str,
     redirect_uri: &str,
+    client_id: Option<&str>,
     device_name: &str,
 ) -> Result<(AuthResponse, VaultConfig), String> {
-    let base = server_url.trim().trim_end_matches('/');
-    let client = http_client()?;
-    let auth_resp = client
-        .post(format!("{base}/auth/google-code"))
-        .json(&serde_json::json!({
-            "code": code.trim(),
-            "codeVerifier": code_verifier.trim(),
-            "redirectUri": redirect_uri.trim(),
-            "deviceName": device_name
-        }))
-        .send()
-        .map_err(|e| format!("Erro de ligação ao servidor Tailscale: {e}"))?;
-
-    if !auth_resp.status().is_success() {
-        return Err(format!("Falha na autenticação: {}", auth_resp.text().unwrap_or_default()));
-    }
-    let auth: AuthResponse = auth_resp.json().map_err(|e| e.to_string())?;
-
-    let bundle_resp = client
-        .get(format!("{base}/auth/key-bundle"))
-        .bearer_auth(&auth.access_token)
-        .send()
-        .map_err(|e| format!("Erro ao obter key-bundle do servidor: {e}"))?;
-
-    if !bundle_resp.status().is_success() {
-        return Err("Nenhum cofre encontrado neste servidor para esta conta Google.".into());
-    }
-    let bundle: VaultConfig = bundle_resp.json().map_err(|e| e.to_string())?;
+    let base = normalize_server_url(server_url);
+    let auth = post_google_code_auth(&base, code, code_verifier, redirect_uri, client_id, device_name)?;
+    let bundle = fetch_optional_key_bundle(&base, &auth.access_token)?
+        .ok_or_else(|| "Nenhum cofre encontrado neste servidor para esta conta Google.".to_string())?;
     Ok((auth, bundle))
 }
 
@@ -580,32 +784,10 @@ pub fn authenticate_and_fetch_bundle(
     id_token: &str,
     device_name: &str,
 ) -> Result<(AuthResponse, VaultConfig), String> {
-    let base = server_url.trim().trim_end_matches('/');
-    let client = http_client()?;
-    let auth_resp = client
-        .post(format!("{base}/auth/google"))
-        .json(&serde_json::json!({
-            "idToken": id_token.trim(),
-            "deviceName": device_name
-        }))
-        .send()
-        .map_err(|e| format!("Erro de ligação ao servidor Tailscale: {e}"))?;
-
-    if !auth_resp.status().is_success() {
-        return Err(format!("Falha na autenticação: {}", auth_resp.text().unwrap_or_default()));
-    }
-    let auth: AuthResponse = auth_resp.json().map_err(|e| e.to_string())?;
-
-    let bundle_resp = client
-        .get(format!("{base}/auth/key-bundle"))
-        .bearer_auth(&auth.access_token)
-        .send()
-        .map_err(|e| format!("Erro ao obter key-bundle do servidor: {e}"))?;
-
-    if !bundle_resp.status().is_success() {
-        return Err("Nenhum cofre encontrado neste servidor para esta conta Google.".into());
-    }
-    let bundle: VaultConfig = bundle_resp.json().map_err(|e| e.to_string())?;
+    let base = normalize_server_url(server_url);
+    let auth = post_google_token_auth(&base, id_token, device_name)?;
+    let bundle = fetch_optional_key_bundle(&base, &auth.access_token)?
+        .ok_or_else(|| "Nenhum cofre encontrado neste servidor para esta conta Google.".to_string())?;
     Ok((auth, bundle))
 }
 
@@ -614,13 +796,12 @@ pub fn save_restored_session(
     server_url: &str,
     google_client_id: &str,
     auth: &AuthResponse,
+    auth_type: &str,
+    device_name: &str,
 ) -> Result<(), String> {
-    let base = server_url.trim().trim_end_matches('/');
-    set_meta(conn, "server_url", base)?;
-    set_meta(conn, "google_client_id", google_client_id.trim())?;
-    set_meta(conn, "access_token", &auth.access_token)?;
-    set_meta(conn, "refresh_token", &auth.refresh_token)?;
-    set_meta(conn, "email", &auth.email)?;
+    let base = normalize_server_url(server_url);
+    save_oauth_client_id(conn, google_client_id)?;
+    save_auth_session_meta(conn, &base, auth, auth_type, device_name)?;
     Ok(())
 }
 
@@ -1058,12 +1239,119 @@ fn upsert_conflict(
     }
 }
 
+struct LocalEntitySummary {
+    updated_at: i64,
+    deleted_at: Option<i64>,
+    is_dirty: i32,
+}
+
 struct SyncSnapshot {
     base: String,
     access_token: String,
     refresh_token: String,
     since_rev: i64,
+    device_name: String,
     dirty_plain: HashMap<(String, String), (i64, Value, Option<i64>, i64)>, // (base_rev, json, deleted_at, updated_at)
+}
+
+fn entity_label_and_summary(entity_type: &str, v: &Value, deleted_at: Option<i64>) -> (String, String) {
+    let raw_label = v["name"]
+        .as_str()
+        .or_else(|| v["date_iso"].as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let label = if raw_label.is_empty() {
+        entity_type.to_string()
+    } else {
+        raw_label
+    };
+    if deleted_at.is_some() {
+        return (label, "Marcado para eliminação".into());
+    }
+    let summary = match entity_type {
+        "streak" => {
+            let stype = v["type"].as_str().unwrap_or("D");
+            let dates_count = v["completed_dates_json"]
+                .as_str()
+                .and_then(|s| serde_json::from_str::<Vec<i64>>(s).ok())
+                .map(|d| d.len())
+                .unwrap_or(0);
+            format!("Hábito ({stype}) • {dates_count} registos")
+        }
+        "task" => {
+            let done = v["is_completed"].as_bool().unwrap_or(false);
+            let prio = v["priority"].as_i64().unwrap_or(3);
+            if done {
+                format!("Tarefa concluída • P{prio}")
+            } else {
+                format!("Tarefa pendente • P{prio}")
+            }
+        }
+        "list" => {
+            let len = v["content"].as_str().map(|s| s.chars().count()).unwrap_or(0);
+            format!("Nota • {len} caracteres")
+        }
+        "tag" => {
+            let color = v["color"].as_str().unwrap_or("#757575");
+            format!("Etiqueta ({color})")
+        }
+        "diary" => {
+            let len = v["content"].as_str().map(|s| s.chars().count()).unwrap_or(0);
+            format!("Diário • {len} caracteres")
+        }
+        _ => entity_type.to_string(),
+    };
+    (label, summary)
+}
+
+fn count_active_local_records(conn: &Connection) -> i64 {
+    let mut total = 0i64;
+    for table in ["streaks", "tasks", "lists", "tags", "diary_entries"] {
+        let count: i64 = conn
+            .query_row(
+                &format!("SELECT COUNT(*) FROM {table} WHERE deleted_at IS NULL"),
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        total += count;
+    }
+    total
+}
+
+fn collect_local_meta_map(conn: &Connection) -> Result<HashMap<(String, String), LocalEntitySummary>, String> {
+    let mut map = HashMap::new();
+    for entity_type in ["streak", "task", "list", "tag", "diary"] {
+        let table = table_for_entity(entity_type)?;
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT sync_id, updated_at, deleted_at, is_dirty FROM {table}"
+            ))
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, Option<i64>>(2)?,
+                    r.get::<_, i32>(3)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        for row in rows.flatten() {
+            let (sync_id, updated_at, deleted_at, is_dirty) = row;
+            map.insert(
+                (entity_type.to_string(), sync_id),
+                LocalEntitySummary {
+                    updated_at,
+                    deleted_at,
+                    is_dirty,
+                },
+            );
+        }
+    }
+    Ok(map)
 }
 
 fn collect_sync_snapshot(conn: &Connection) -> Result<SyncSnapshot, String> {
@@ -1076,6 +1364,7 @@ fn collect_sync_snapshot(conn: &Connection) -> Result<SyncSnapshot, String> {
     let since_rev = get_meta(conn, "last_revision")
         .and_then(|v| v.parse::<i64>().ok())
         .unwrap_or(0);
+    let device_name = get_meta(conn, "device_name").unwrap_or_else(|| "MyStreaks Desktop".into());
 
     let mut dirty_plain = HashMap::new();
     for entity_type in ["streak", "task", "list", "tag", "diary"] {
@@ -1106,6 +1395,7 @@ fn collect_sync_snapshot(conn: &Connection) -> Result<SyncSnapshot, String> {
         access_token,
         refresh_token,
         since_rev,
+        device_name,
         dirty_plain,
     })
 }
@@ -1136,7 +1426,75 @@ struct NetworkSyncOutput {
     final_cursor: i64,
 }
 
-fn execute_network_sync(snap: &SyncSnapshot, dek: &[u8; 32]) -> Result<NetworkSyncOutput, String> {
+fn fetch_all_pulled_items(
+    base: &str,
+    access_token: &mut String,
+    refresh_token: &mut String,
+    refreshed_auth: &mut Option<AuthResponse>,
+    dek: &[u8; 32],
+    since_rev: i64,
+) -> Result<(Vec<DecryptedPullItem>, i64), String> {
+    let mut cursor = since_rev;
+    let mut latest_rev: i64;
+    let mut pulled_items: Vec<DecryptedPullItem> = Vec::new();
+
+    loop {
+        let (resp, maybe_auth) = send_with_refresh(
+            base,
+            access_token,
+            refresh_token,
+            |client, tok| {
+                client
+                    .get(format!("{base}/sync/pull?since_revision={cursor}&limit=200"))
+                    .bearer_auth(tok)
+            },
+        )?;
+        if let Some(a) = maybe_auth {
+            *refreshed_auth = Some(a);
+        }
+        if !resp.status().is_success() {
+            return Err(format!(
+                "Erro no servidor (/sync/pull): {}",
+                resp.text().unwrap_or_default()
+            ));
+        }
+        let pull_res: PullResponse = resp.json().map_err(|e| e.to_string())?;
+        latest_rev = pull_res.latest_revision;
+        let page_count = pull_res.records.len();
+
+        for item in pull_res.records {
+            let remote_plain = crypto::decrypt_e2ee_payload(dek, &item.ciphertext_b64)?;
+            let remote_val: Value = serde_json::from_str(&remote_plain).map_err(|e| e.to_string())?;
+            pulled_items.push(DecryptedPullItem {
+                entity_type: item.entity_type,
+                sync_id: item.sync_id,
+                revision: item.revision,
+                remote_val,
+                updated_at: item.updated_at,
+                deleted_at: item.deleted_at,
+            });
+        }
+
+        let next_cursor = if pull_res.has_more {
+            pull_res.last_returned_revision
+        } else {
+            pull_res.latest_revision
+        };
+        if !pull_res.has_more || page_count == 0 || next_cursor <= cursor {
+            cursor = next_cursor.max(latest_rev);
+            break;
+        }
+        cursor = next_cursor;
+    }
+
+    Ok((pulled_items, cursor.max(latest_rev)))
+}
+
+fn execute_network_sync(
+    snap: &SyncSnapshot,
+    dek: &[u8; 32],
+    force_overwrite_older: bool,
+) -> Result<NetworkSyncOutput, String> {
     let mut access_token = snap.access_token.clone();
     let mut refresh_token = snap.refresh_token.clone();
     let mut refreshed_auth: Option<AuthResponse> = None;
@@ -1175,7 +1533,11 @@ fn execute_network_sync(snap: &SyncSnapshot, dek: &[u8; 32]) -> Result<NetworkSy
                 client
                     .post(format!("{}/sync/push", snap.base))
                     .bearer_auth(tok)
-                    .json(&serde_json::json!({ "records": chunk_vec }))
+                    .json(&serde_json::json!({
+                        "records": chunk_vec,
+                        "deviceName": snap.device_name,
+                        "forceOverwriteOlder": force_overwrite_older
+                    }))
             },
         )?;
         if let Some(a) = maybe_auth {
@@ -1204,66 +1566,312 @@ fn execute_network_sync(snap: &SyncSnapshot, dek: &[u8; 32]) -> Result<NetworkSy
     }
 
     // 2. Paginated pull
-    let mut cursor = snap.since_rev;
-    let mut latest_rev: i64;
-    let mut pulled_items: Vec<DecryptedPullItem> = Vec::new();
-
-    loop {
-        let (resp, maybe_auth) = send_with_refresh(
-            &snap.base,
-            &mut access_token,
-            &mut refresh_token,
-            |client, tok| {
-                client
-                    .get(format!("{}/sync/pull?since_revision={cursor}&limit=200", snap.base))
-                    .bearer_auth(tok)
-            },
-        )?;
-        if let Some(a) = maybe_auth {
-            refreshed_auth = Some(a);
-        }
-        if !resp.status().is_success() {
-            return Err(format!(
-                "Erro no servidor (/sync/pull): {}",
-                resp.text().unwrap_or_default()
-            ));
-        }
-        let pull_res: PullResponse = resp.json().map_err(|e| e.to_string())?;
-        latest_rev = pull_res.latest_revision;
-        let page_count = pull_res.records.len();
-
-        for item in pull_res.records {
-            let remote_plain = crypto::decrypt_e2ee_payload(dek, &item.ciphertext_b64)?;
-            let remote_val: Value = serde_json::from_str(&remote_plain).map_err(|e| e.to_string())?;
-            pulled_items.push(DecryptedPullItem {
-                entity_type: item.entity_type,
-                sync_id: item.sync_id,
-                revision: item.revision,
-                remote_val,
-                updated_at: item.updated_at,
-                deleted_at: item.deleted_at,
-            });
-        }
-
-        let next_cursor = if pull_res.has_more {
-            pull_res.last_returned_revision
-        } else {
-            pull_res.latest_revision
-        };
-        if !pull_res.has_more || page_count == 0 || next_cursor <= cursor {
-            cursor = next_cursor.max(latest_rev);
-            break;
-        }
-        cursor = next_cursor;
-    }
+    let (pulled_items, final_cursor) = fetch_all_pulled_items(
+        &snap.base,
+        &mut access_token,
+        &mut refresh_token,
+        &mut refreshed_auth,
+        dek,
+        snap.since_rev,
+    )?;
 
     Ok(NetworkSyncOutput {
         refreshed_auth,
         applied: applied_all,
         push_conflicts,
         pulled_items,
-        final_cursor: cursor.max(latest_rev),
+        final_cursor,
     })
+}
+
+fn analyze_sync_preview(
+    summary: &SyncSummaryResp,
+    snap: &SyncSnapshot,
+    local_meta: &HashMap<(String, String), LocalEntitySummary>,
+    local_active_records: i64,
+    pulled_items: &[DecryptedPullItem],
+) -> SyncPreviewDto {
+    let mut pull_new_count = 0usize;
+    let mut pull_update_count = 0usize;
+    let mut pull_delete_count = 0usize;
+    let mut conflict_count = 0usize;
+    let mut remote_older_count = 0usize;
+    let mut items: Vec<SyncPreviewItemDto> = Vec::new();
+
+    for ((etype, sid), (_base_rev, val, deleted_at, updated_at)) in &snap.dirty_plain {
+        let (label, sum) = entity_label_and_summary(etype, val, *deleted_at);
+        items.push(SyncPreviewItemDto {
+            entity_type: etype.clone(),
+            sync_id: sid.clone(),
+            label,
+            action: "push_local".into(),
+            updated_at: *updated_at,
+            local_updated_at: Some(*updated_at),
+            deleted_at: *deleted_at,
+            is_older_than_local: false,
+            summary: format!("A enviar: {sum}"),
+        });
+    }
+
+    for item in pulled_items {
+        let key = (item.entity_type.clone(), item.sync_id.clone());
+        let local_opt = local_meta.get(&key);
+        let (label, sum) = entity_label_and_summary(&item.entity_type, &item.remote_val, item.deleted_at);
+
+        let (action, is_older_than_local, local_updated_at) = match local_opt {
+            None => {
+                if item.deleted_at.is_some() {
+                    continue;
+                }
+                pull_new_count += 1;
+                ("pull_new".to_string(), false, None)
+            }
+            Some(local) => {
+                let older = local.deleted_at.is_none()
+                    && item.updated_at + 60_000 < local.updated_at;
+                if older {
+                    remote_older_count += 1;
+                }
+                if local.is_dirty == 1 {
+                    conflict_count += 1;
+                    ("conflict".to_string(), older, Some(local.updated_at))
+                } else if item.deleted_at.is_some() && local.deleted_at.is_none() {
+                    pull_delete_count += 1;
+                    ("pull_delete".to_string(), older, Some(local.updated_at))
+                } else if older {
+                    pull_update_count += 1;
+                    ("older_remote".to_string(), true, Some(local.updated_at))
+                } else {
+                    pull_update_count += 1;
+                    ("pull_update".to_string(), false, Some(local.updated_at))
+                }
+            }
+        };
+
+        items.push(SyncPreviewItemDto {
+            entity_type: item.entity_type.clone(),
+            sync_id: item.sync_id.clone(),
+            label,
+            action,
+            updated_at: item.updated_at,
+            local_updated_at,
+            deleted_at: item.deleted_at,
+            is_older_than_local,
+            summary: sum,
+        });
+    }
+
+    items.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    items.truncate(150);
+
+    let mut risk_warnings: Vec<String> = Vec::new();
+    if remote_older_count > 0 {
+        risk_warnings.push(format!(
+            "Atenção: {remote_older_count} registo(s) do servidor têm data mais antiga do que os teus dados locais (possível versão anterior)."
+        ));
+    }
+    if pull_delete_count >= 3
+        || (pull_delete_count > 0
+            && local_active_records > 0
+            && (pull_delete_count as i64) * 2 >= local_active_records)
+    {
+        risk_warnings.push(format!(
+            "Atenção: Esta sincronização vai eliminar {pull_delete_count} registo(s) neste dispositivo."
+        ));
+    }
+    if conflict_count > 0 {
+        risk_warnings.push(format!(
+            "{conflict_count} item(ns) têm alterações simultâneas cá e noutro dispositivo (será aberto conflito para decidires manualmente)."
+        ));
+    }
+    if summary.active_records == 0 && local_active_records > 0 && snap.since_rev > 0 {
+        risk_warnings.push(format!(
+            "O servidor não tem registos ativos enquanto este dispositivo tem {local_active_records}."
+        ));
+    }
+
+    SyncPreviewDto {
+        server_latest_revision: summary.latest_revision,
+        local_revision: snap.since_rev,
+        last_sync_at: summary.last_sync_at,
+        last_sync_device: summary.last_sync_device.clone(),
+        server_active_records: summary.active_records,
+        server_deleted_records: summary.deleted_records,
+        local_active_records,
+        push_count: snap.dirty_plain.len(),
+        pull_new_count,
+        pull_update_count,
+        pull_delete_count,
+        conflict_count,
+        remote_older_count,
+        risk_warnings,
+        items,
+    }
+}
+
+pub fn get_sync_preview_state(state: &AppState) -> Result<SyncPreviewDto, String> {
+    let (snap, dek, local_meta, local_active) = {
+        let db_guard = state.db.lock().map_err(|e| e.to_string())?;
+        let conn = db_guard.as_ref().ok_or("Cofre bloqueado.")?;
+        let dek_guard = state.dek.lock().map_err(|e| e.to_string())?;
+        let dek = *dek_guard.as_ref().ok_or("Chave de encriptação indisponível.")?;
+        (
+            collect_sync_snapshot(conn)?,
+            dek,
+            collect_local_meta_map(conn)?,
+            count_active_local_records(conn),
+        )
+    };
+
+    let mut access_token = snap.access_token.clone();
+    let mut refresh_token = snap.refresh_token.clone();
+    let mut refreshed_auth: Option<AuthResponse> = None;
+
+    if access_token.is_empty() {
+        let auth = refresh_access_token_http(&snap.base, &refresh_token)?;
+        access_token = auth.access_token.clone();
+        refresh_token = auth.refresh_token.clone();
+        refreshed_auth = Some(auth);
+    }
+
+    let (summary_resp, maybe_auth) = send_with_refresh(
+        &snap.base,
+        &mut access_token,
+        &mut refresh_token,
+        |client, tok| client.get(format!("{}/sync/summary", snap.base)).bearer_auth(tok),
+    )?;
+    if let Some(a) = maybe_auth {
+        refreshed_auth = Some(a);
+    }
+    if !summary_resp.status().is_success() {
+        return Err(format!(
+            "Erro ao consultar resumo no servidor ({})",
+            summary_resp.status()
+        ));
+    }
+    let summary: SyncSummaryResp = summary_resp.json().map_err(|e| e.to_string())?;
+
+    let (pulled_items, _) = fetch_all_pulled_items(
+        &snap.base,
+        &mut access_token,
+        &mut refresh_token,
+        &mut refreshed_auth,
+        &dek,
+        snap.since_rev,
+    )?;
+
+    if let Some(auth) = refreshed_auth {
+        if let Ok(db_guard) = state.db.lock() {
+            if let Some(conn) = db_guard.as_ref() {
+                let _ = set_meta(conn, "access_token", &auth.access_token);
+                let _ = set_meta(conn, "refresh_token", &auth.refresh_token);
+            }
+        }
+    }
+
+    Ok(analyze_sync_preview(
+        &summary,
+        &snap,
+        &local_meta,
+        local_active,
+        &pulled_items,
+    ))
+}
+
+pub fn save_local_checkpoint(
+    app_dir: &Path,
+    conn: &Connection,
+    dek: &[u8; 32],
+    reason: &str,
+) -> Result<LocalCheckpointDto, String> {
+    let dir = app_dir.join("checkpoints");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Erro ao criar pasta de checkpoints: {e}"))?;
+    let json = crate::importer::export_backup_json(conn)?;
+    let cipher = crypto::encrypt_e2ee_payload(dek, &json)?;
+    let now = chrono::Utc::now().timestamp_millis();
+    let id = format!("cp_{now}");
+    let path = dir.join(format!("{id}.json"));
+    let payload = serde_json::json!({
+        "id": id,
+        "created_at": now,
+        "reason": reason,
+        "ciphertext_b64": cipher,
+    });
+    let bytes = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
+    std::fs::write(&path, &bytes).map_err(|e| format!("Erro ao guardar checkpoint: {e}"))?;
+
+    // Retain newest 5 checkpoints
+    if let Ok(mut list) = list_local_checkpoints(app_dir) {
+        if list.len() > 5 {
+            for old in list.drain(5..) {
+                let _ = std::fs::remove_file(dir.join(format!("{}.json", old.id)));
+            }
+        }
+    }
+
+    Ok(LocalCheckpointDto {
+        id,
+        created_at: now,
+        reason: reason.to_string(),
+        size_bytes: bytes.len() as u64,
+    })
+}
+
+pub fn list_local_checkpoints(app_dir: &Path) -> Result<Vec<LocalCheckpointDto>, String> {
+    let dir = app_dir.join("checkpoints");
+    if !dir.exists() {
+        return Ok(Vec::new());
+    }
+    let mut items = Vec::new();
+    let entries = std::fs::read_dir(&dir).map_err(|e| e.to_string())?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("json") {
+            continue;
+        }
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                let id = val["id"].as_str().unwrap_or("").to_string();
+                let created_at = val["created_at"].as_i64().unwrap_or(0);
+                let reason = val["reason"].as_str().unwrap_or("Pré-sincronização").to_string();
+                let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(raw.len() as u64);
+                if !id.is_empty() {
+                    items.push(LocalCheckpointDto {
+                        id,
+                        created_at,
+                        reason,
+                        size_bytes,
+                    });
+                }
+            }
+        }
+    }
+    items.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+    Ok(items)
+}
+
+pub fn restore_local_checkpoint(
+    app_dir: &Path,
+    conn: &mut Connection,
+    dek: &[u8; 32],
+    id: &str,
+) -> Result<crate::importer::ImportSummary, String> {
+    if id.contains('/') || id.contains('\\') || id.contains("..") {
+        return Err("Identificador de checkpoint inválido.".into());
+    }
+    let path = app_dir.join("checkpoints").join(format!("{id}.json"));
+    let raw = std::fs::read_to_string(&path)
+        .map_err(|e| format!("Checkpoint não encontrado ({id}): {e}"))?;
+    let val: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    let cipher = val["ciphertext_b64"]
+        .as_str()
+        .ok_or("Checkpoint corrompido (sem ciphertext).")?;
+    let plain = crypto::decrypt_e2ee_payload(dek, cipher)?;
+    // Safety net before restoring
+    if count_active_local_records(conn) > 0 {
+        let _ = save_local_checkpoint(app_dir, conn, dek, "Antes de restaurar checkpoint");
+    }
+    crate::importer::import_backup_json(conn, &plain)
 }
 
 fn apply_network_sync_output(
@@ -1401,24 +2009,38 @@ fn apply_network_sync_output(
 
 pub fn sync_now(app: &AppHandle, conn: &Connection, dek: &[u8; 32]) -> Result<SyncResultDto, String> {
     let snap = collect_sync_snapshot(conn)?;
-    let out = execute_network_sync(&snap, dek)?;
+    let out = execute_network_sync(&snap, dek, false)?;
     apply_network_sync_output(app, conn, &snap, out)
 }
 
 /// Non-blocking DB lock sync: holds `state.db` only for quick snapshot/commit, NEVER during HTTP I/O.
 pub fn sync_now_state(app: &AppHandle, state: &AppState) -> Result<SyncResultDto, String> {
+    sync_now_state_with_options(app, state, false, false)
+}
+
+pub fn sync_now_state_with_options(
+    app: &AppHandle,
+    state: &AppState,
+    is_background: bool,
+    force_overwrite_older: bool,
+) -> Result<SyncResultDto, String> {
     let _sync_guard = state.sync_lock.lock().map_err(|e| e.to_string())?;
     let now = chrono::Utc::now().timestamp_millis();
 
-    let (snap, dek) = {
+    let (snap, dek, local_meta, local_active) = {
         let db_guard = state.db.lock().map_err(|e| e.to_string())?;
         let conn = db_guard.as_ref().ok_or("Cofre bloqueado.")?;
         let dek_guard = state.dek.lock().map_err(|e| e.to_string())?;
         let dek = *dek_guard.as_ref().ok_or("Chave de encriptação indisponível.")?;
-        (collect_sync_snapshot(conn)?, dek)
+        (
+            collect_sync_snapshot(conn)?,
+            dek,
+            collect_local_meta_map(conn)?,
+            count_active_local_records(conn),
+        )
     };
 
-    let out = match execute_network_sync(&snap, &dek) {
+    let out = match execute_network_sync(&snap, &dek, force_overwrite_older) {
         Ok(o) => o,
         Err(err) => {
             let st = if err.contains("rede") || err.contains("timeout") || err.contains("ligação") {
@@ -1438,11 +2060,58 @@ pub fn sync_now_state(app: &AppHandle, state: &AppState) -> Result<SyncResultDto
         }
     };
 
+    if is_background && !out.pulled_items.is_empty() {
+        let dummy_summary = SyncSummaryResp {
+            latest_revision: out.final_cursor,
+            last_sync_at: None,
+            last_sync_device: None,
+            total_records: 0,
+            active_records: 0,
+            deleted_records: 0,
+        };
+        let preview = analyze_sync_preview(&dummy_summary, &snap, &local_meta, local_active, &out.pulled_items);
+        if preview.remote_older_count > 0 || preview.pull_delete_count >= 3 {
+            let msg = format!(
+                "Sincronização automática pausada: {} registo(s) mais antigo(s) / {} eliminação(ões). Abre a pré-visualização para confirmar.",
+                preview.remote_older_count, preview.pull_delete_count
+            );
+            let _ = app.emit(
+                "sync-status",
+                SyncStatusEvent {
+                    state: "warning".into(),
+                    message: msg.clone(),
+                    timestamp: now,
+                },
+            );
+            let _ = app
+                .notification()
+                .builder()
+                .title("Proteção Anti-Regressão Ativada")
+                .body(&msg)
+                .show();
+            return Err(msg);
+        }
+    }
+
     let res = {
         let db_guard = state.db.lock().map_err(|e| e.to_string())?;
         let conn = db_guard.as_ref().ok_or("Cofre bloqueado.")?;
+        if !out.pulled_items.is_empty() && local_active > 0 {
+            let reason = if force_overwrite_older {
+                "Pré-sincronização (forçada)"
+            } else {
+                "Pré-sincronização automática"
+            };
+            let _ = save_local_checkpoint(&state.app_dir, conn, &dek, reason);
+        }
         apply_network_sync_output(app, conn, &snap, out)?
     };
+
+    if !is_background {
+        if let Ok(mut paused) = state.pause_auto_sync.lock() {
+            *paused = false;
+        }
+    }
 
     let _ = app.emit(
         "sync-status",
@@ -1731,26 +2400,31 @@ pub fn revoke_device(conn: &Connection, device_id: &str) -> Result<(), String> {
 
 pub fn start_auto_sync_scheduler(app: AppHandle) {
     std::thread::spawn(move || {
-        // Initial short delay after launch
-        std::thread::sleep(std::time::Duration::from_secs(12));
+        // Initial delay after launch so authenticated login Sync Preview prompt can appear first
+        std::thread::sleep(std::time::Duration::from_secs(35));
 
         loop {
             let state = app.state::<AppState>();
-            let should_sync = {
-                if let (Ok(db_guard), Ok(dek_guard)) = (state.db.lock(), state.dek.lock()) {
-                    if let (Some(conn), Some(_)) = (db_guard.as_ref(), dek_guard.as_ref()) {
-                        let cfg = get_sync_config(conn);
-                        cfg.is_authenticated && !cfg.server_url.is_empty() && !cfg.key_bundle_conflict
-                    } else {
-                        false
-                    }
+            let paused = state
+                .pause_auto_sync
+                .lock()
+                .map(|g| *g)
+                .unwrap_or(false);
+            let should_sync = if paused {
+                false
+            } else if let (Ok(db_guard), Ok(dek_guard)) = (state.db.lock(), state.dek.lock()) {
+                if let (Some(conn), Some(_)) = (db_guard.as_ref(), dek_guard.as_ref()) {
+                    let cfg = get_sync_config(conn);
+                    cfg.is_authenticated && !cfg.server_url.is_empty() && !cfg.key_bundle_conflict
                 } else {
                     false
                 }
+            } else {
+                false
             };
 
             if should_sync {
-                if let Ok(res) = sync_now_state(&app, &state) {
+                if let Ok(res) = sync_now_state_with_options(&app, &state, true, false) {
                     let _ = app.emit("sync-completed", res);
                 }
             }
@@ -1927,5 +2601,112 @@ mod tests {
         let rec2: BackupSnapshotRecord = serde_json::from_str(numeric_json).unwrap();
         assert_eq!(rec2.revision, 7);
         assert_eq!(rec2.deleted_at, None);
+    }
+
+    #[test]
+    fn normalize_server_url_adds_http_and_trims() {
+        assert_eq!(normalize_server_url("  100.64.0.10:8443/ "), "http://100.64.0.10:8443");
+        assert_eq!(normalize_server_url("https://casaos.ts.net///"), "https://casaos.ts.net");
+        assert_eq!(normalize_server_url("   "), "");
+    }
+
+    #[test]
+    fn checkpoint_encrypt_list_and_restore_roundtrip() {
+        let mut db = setup_mem_db();
+        let dek = random_bytes::<32>();
+        db.conn
+            .execute(
+                "INSERT INTO tasks (sync_id, name, is_completed, priority, updated_at, is_dirty)
+                 VALUES ('t-cp', 'Estudar Rust', 0, 2, 1000, 0)",
+                [],
+            )
+            .unwrap();
+
+        let cp = save_local_checkpoint(&db.dir, &db.conn, &dek, "Teste checkpoint").unwrap();
+        let list = list_local_checkpoints(&db.dir).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, cp.id);
+        assert_eq!(list[0].reason, "Teste checkpoint");
+
+        // Simulate bad sync deleting the task locally
+        db.conn
+            .execute("UPDATE tasks SET deleted_at = 2000 WHERE sync_id = 't-cp'", [])
+            .unwrap();
+
+        let restored = restore_local_checkpoint(&db.dir, &mut db.conn, &dek, &cp.id).unwrap();
+        assert_eq!(restored.tasks, 1);
+
+        let (deleted_at, dirty): (Option<i64>, i32) = db
+            .conn
+            .query_row(
+                "SELECT deleted_at, is_dirty FROM tasks WHERE sync_id = 't-cp'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(deleted_at, None);
+        assert_eq!(dirty, 1);
+    }
+
+    #[test]
+    fn analyze_preview_flags_older_remote_and_bulk_deletes() {
+        let summary = SyncSummaryResp {
+            latest_revision: 12,
+            last_sync_at: Some(9_000),
+            last_sync_device: Some("Pixel".into()),
+            total_records: 5,
+            active_records: 2,
+            deleted_records: 3,
+        };
+        let snap = SyncSnapshot {
+            base: "http://localhost:8443".into(),
+            access_token: "t".into(),
+            refresh_token: "r".into(),
+            since_rev: 5,
+            device_name: "Desktop".into(),
+            dirty_plain: HashMap::new(),
+        };
+        let mut local_meta = HashMap::new();
+        local_meta.insert(
+            ("streak".to_string(), "s-1".to_string()),
+            LocalEntitySummary {
+                updated_at: 500_000,
+                deleted_at: None,
+                is_dirty: 0,
+            },
+        );
+        for i in 1..=3 {
+            local_meta.insert(
+                ("task".to_string(), format!("t-{i}")),
+                LocalEntitySummary {
+                    updated_at: 500_000,
+                    deleted_at: None,
+                    is_dirty: 0,
+                },
+            );
+        }
+        let mut pulled = vec![DecryptedPullItem {
+            entity_type: "streak".into(),
+            sync_id: "s-1".into(),
+            revision: 9,
+            remote_val: serde_json::json!({ "name": "Corrida", "type": "D", "completed_dates_json": "[]" }),
+            updated_at: 100_000, // >60s older than local 500_000!
+            deleted_at: None,
+        }];
+        for i in 1..=3 {
+            pulled.push(DecryptedPullItem {
+                entity_type: "task".into(),
+                sync_id: format!("t-{i}"),
+                revision: 9 + i as i64,
+                remote_val: serde_json::json!({ "name": format!("Task {i}") }),
+                updated_at: 600_000,
+                deleted_at: Some(600_000),
+            });
+        }
+        let preview = analyze_sync_preview(&summary, &snap, &local_meta, 4, &pulled);
+        assert_eq!(preview.remote_older_count, 1);
+        assert_eq!(preview.pull_delete_count, 3);
+        assert_eq!(preview.risk_warnings.len(), 2);
+        assert_eq!(preview.last_sync_device.as_deref(), Some("Pixel"));
     }
 }
