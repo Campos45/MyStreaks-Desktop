@@ -2408,39 +2408,161 @@ pub fn revoke_device(conn: &Connection, device_id: &str) -> Result<(), String> {
     Ok(())
 }
 
+static DEBOUNCE_SYNC_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn can_auto_sync_now(state: &AppState) -> bool {
+    let paused = state
+        .pause_auto_sync
+        .lock()
+        .map(|g| *g)
+        .unwrap_or(false);
+    if paused {
+        return false;
+    }
+    if let (Ok(db_guard), Ok(dek_guard)) = (state.db.lock(), state.dek.lock()) {
+        if let (Some(conn), Some(_)) = (db_guard.as_ref(), dek_guard.as_ref()) {
+            let cfg = get_sync_config(conn);
+            return cfg.is_authenticated && !cfg.server_url.is_empty() && !cfg.key_bundle_conflict;
+        }
+    }
+    false
+}
+
+pub fn schedule_debounced_sync(app: AppHandle) {
+    use std::sync::atomic::Ordering;
+    let gen = DEBOUNCE_SYNC_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(1200));
+        if DEBOUNCE_SYNC_GEN.load(Ordering::SeqCst) != gen {
+            return;
+        }
+        let state = app.state::<AppState>();
+        if !can_auto_sync_now(&state) {
+            return;
+        }
+        if let Ok(res) = sync_now_state_with_options(&app, &state, true, false) {
+            let _ = app.emit("sync-completed", res);
+        }
+    });
+}
+
+pub fn start_realtime_sync_listener(app: AppHandle) {
+    use std::io::{BufRead, BufReader};
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(6));
+        let sse_client = match Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(90))
+            .build()
+        {
+            Ok(c) => c,
+            Err(_) => return,
+        };
+
+        let mut backoff_secs = 2u64;
+        loop {
+            let state = app.state::<AppState>();
+            if !can_auto_sync_now(&state) {
+                std::thread::sleep(std::time::Duration::from_secs(4));
+                backoff_secs = 2;
+                continue;
+            }
+
+            let creds: Option<(String, String, i64)> = {
+                if let Ok(db_guard) = state.db.lock() {
+                    if let Some(conn) = db_guard.as_ref() {
+                        let base = get_meta(conn, "server_url").unwrap_or_default();
+                        let mut tok = get_meta(conn, "access_token").unwrap_or_default();
+                        let rev = get_meta(conn, "last_revision")
+                            .and_then(|v| v.parse::<i64>().ok())
+                            .unwrap_or(0);
+                        if tok.is_empty() && !base.is_empty() {
+                            if let Ok(new_tok) = refresh_access_token(conn, &base) {
+                                tok = new_tok;
+                            }
+                        }
+                        if !base.is_empty() && !tok.is_empty() {
+                            Some((base, tok, rev))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+
+            let Some((base, tok, mut local_rev)) = creds else {
+                std::thread::sleep(std::time::Duration::from_secs(4));
+                continue;
+            };
+
+            match sse_client
+                .get(format!("{base}/sync/events"))
+                .bearer_auth(&tok)
+                .send()
+            {
+                Ok(resp) if resp.status().is_success() => {
+                    backoff_secs = 2;
+                    let mut reader = BufReader::new(resp);
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        match reader.read_line(&mut line) {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {
+                                let trimmed = line.trim();
+                                if let Some(json_str) = trimmed.strip_prefix("data:") {
+                                    if let Ok(val) = serde_json::from_str::<Value>(json_str.trim()) {
+                                        let remote_rev = val["latestRevision"].as_i64().unwrap_or(0);
+                                        if remote_rev > local_rev && can_auto_sync_now(&state) {
+                                            if let Ok(res) = sync_now_state_with_options(&app, &state, true, false) {
+                                                local_rev = res.latest_revision;
+                                                let _ = app.emit("sync-completed", res);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(resp) if resp.status().as_u16() == 401 => {
+                    if let Ok(db_guard) = state.db.lock() {
+                        if let Some(conn) = db_guard.as_ref() {
+                            let _ = refresh_access_token(conn, &base);
+                        }
+                    }
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                }
+                _ => {
+                    std::thread::sleep(std::time::Duration::from_secs(backoff_secs));
+                    backoff_secs = (backoff_secs * 2).min(15);
+                }
+            }
+        }
+    });
+}
+
 pub fn start_auto_sync_scheduler(app: AppHandle) {
+    start_realtime_sync_listener(app.clone());
+
     std::thread::spawn(move || {
         // Initial delay after launch so authenticated login Sync Preview prompt can appear first
         std::thread::sleep(std::time::Duration::from_secs(35));
 
         loop {
             let state = app.state::<AppState>();
-            let paused = state
-                .pause_auto_sync
-                .lock()
-                .map(|g| *g)
-                .unwrap_or(false);
-            let should_sync = if paused {
-                false
-            } else if let (Ok(db_guard), Ok(dek_guard)) = (state.db.lock(), state.dek.lock()) {
-                if let (Some(conn), Some(_)) = (db_guard.as_ref(), dek_guard.as_ref()) {
-                    let cfg = get_sync_config(conn);
-                    cfg.is_authenticated && !cfg.server_url.is_empty() && !cfg.key_bundle_conflict
-                } else {
-                    false
-                }
-            } else {
-                false
-            };
-
-            if should_sync {
+            if can_auto_sync_now(&state) {
                 if let Ok(res) = sync_now_state_with_options(&app, &state, true, false) {
                     let _ = app.emit("sync-completed", res);
                 }
             }
 
-            // Sync every 5 minutes
-            std::thread::sleep(std::time::Duration::from_secs(300));
+            // Fallback safety poll every 60 seconds (SSE handles immediate updates)
+            std::thread::sleep(std::time::Duration::from_secs(60));
         }
     });
 }

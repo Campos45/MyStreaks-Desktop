@@ -600,12 +600,17 @@ pub async fn restore_from_server_bundle(
 
 #[tauri::command]
 pub fn import_android_backup(
+    app: AppHandle,
     state: State<'_, AppState>,
     file_path: String,
 ) -> Result<ImportSummary, String> {
-    let mut db_guard = state.db.lock().map_err(|e| e.to_string())?;
-    let conn = db_guard.as_mut().ok_or("Cofre bloqueado.")?;
-    importer::import_backup_file(conn, Path::new(&file_path))
+    let summary = {
+        let mut db_guard = state.db.lock().map_err(|e| e.to_string())?;
+        let conn = db_guard.as_mut().ok_or("Cofre bloqueado.")?;
+        importer::import_backup_file(conn, Path::new(&file_path))?
+    };
+    sync_client::schedule_debounced_sync(app);
+    Ok(summary)
 }
 
 #[tauri::command]
@@ -655,7 +660,7 @@ pub fn get_tags(state: State<'_, AppState>) -> Result<Vec<TagDto>, String> {
 }
 
 #[tauri::command]
-pub fn upsert_tag(state: State<'_, AppState>, input: UpsertTagInput) -> Result<String, String> {
+pub fn upsert_tag(app: AppHandle, state: State<'_, AppState>, input: UpsertTagInput) -> Result<String, String> {
     let name = input.name.trim();
     if name.is_empty() {
         return Err("O nome da tag não pode estar vazio.".into());
@@ -691,11 +696,13 @@ pub fn upsert_tag(state: State<'_, AppState>, input: UpsertTagInput) -> Result<S
     )
     .map_err(|e| e.to_string())?;
 
+    drop(db_guard);
+    sync_client::schedule_debounced_sync(app);
     Ok(sync_id)
 }
 
 #[tauri::command]
-pub fn delete_tag(state: State<'_, AppState>, sync_id: String) -> Result<(), String> {
+pub fn delete_tag(app: AppHandle, state: State<'_, AppState>, sync_id: String) -> Result<(), String> {
     let db_guard = state.db.lock().map_err(|e| e.to_string())?;
     let conn = db_guard.as_ref().ok_or("Cofre bloqueado.")?;
     let now = chrono::Utc::now().timestamp_millis();
@@ -704,6 +711,8 @@ pub fn delete_tag(state: State<'_, AppState>, sync_id: String) -> Result<(), Str
         params![now, sync_id],
     )
     .map_err(|e| e.to_string())?;
+    drop(db_guard);
+    sync_client::schedule_debounced_sync(app);
     Ok(())
 }
 
@@ -753,7 +762,7 @@ pub fn get_streaks(state: State<'_, AppState>, include_archived: bool) -> Result
 }
 
 #[tauri::command]
-pub fn create_streak(state: State<'_, AppState>, input: CreateStreakInput) -> Result<String, String> {
+pub fn create_streak(app: AppHandle, state: State<'_, AppState>, input: CreateStreakInput) -> Result<String, String> {
     let name = input.name.trim();
     if name.is_empty() {
         return Err("O nome da streak não pode estar vazio.".into());
@@ -781,11 +790,13 @@ pub fn create_streak(state: State<'_, AppState>, input: CreateStreakInput) -> Re
     .map_err(|e| e.to_string())?;
 
     log_action(conn, "STREAK_NOVA", &format!("Criou a streak '{name}'"));
+    drop(db_guard);
+    sync_client::schedule_debounced_sync(app);
     Ok(sync_id)
 }
 
 #[tauri::command]
-pub fn update_streak(state: State<'_, AppState>, input: UpdateStreakInput) -> Result<(), String> {
+pub fn update_streak(app: AppHandle, state: State<'_, AppState>, input: UpdateStreakInput) -> Result<(), String> {
     let name = input.name.trim();
     if name.is_empty() {
         return Err("O nome da streak não pode estar vazio.".into());
@@ -813,6 +824,8 @@ pub fn update_streak(state: State<'_, AppState>, input: UpdateStreakInput) -> Re
     .map_err(|e| e.to_string())?;
 
     log_action(conn, "STREAK", &format!("Atualizou a streak '{name}'"));
+    drop(db_guard);
+    sync_client::schedule_debounced_sync(app);
     Ok(())
 }
 
@@ -871,6 +884,7 @@ fn compute_history_json(completed_dates: &[i64], streak_type: &str) -> String {
 
 #[tauri::command]
 pub fn toggle_streak_date(
+    app: AppHandle,
     state: State<'_, AppState>,
     sync_id: String,
     date_iso: String,
@@ -937,17 +951,19 @@ pub fn toggle_streak_date(
             date_iso
         ),
     );
+    drop(db_guard);
+    sync_client::schedule_debounced_sync(app);
     Ok(())
 }
 
 #[tauri::command]
-pub fn toggle_streak_today(state: State<'_, AppState>, sync_id: String) -> Result<(), String> {
+pub fn toggle_streak_today(app: AppHandle, state: State<'_, AppState>, sync_id: String) -> Result<(), String> {
     let today_iso = Local::now().date_naive().format("%Y-%m-%d").to_string();
-    toggle_streak_date(state, sync_id, today_iso)
+    toggle_streak_date(app, state, sync_id, today_iso)
 }
 
 #[tauri::command]
-pub fn archive_streak(state: State<'_, AppState>, sync_id: String, archived: bool) -> Result<(), String> {
+pub fn archive_streak(app: AppHandle, state: State<'_, AppState>, sync_id: String, archived: bool) -> Result<(), String> {
     let db_guard = state.db.lock().map_err(|e| e.to_string())?;
     let conn = db_guard.as_ref().ok_or("Cofre bloqueado.")?;
     let now = chrono::Utc::now().timestamp_millis();
@@ -956,11 +972,13 @@ pub fn archive_streak(state: State<'_, AppState>, sync_id: String, archived: boo
         params![archived as i32, now, sync_id],
     )
     .map_err(|e| e.to_string())?;
+    drop(db_guard);
+    sync_client::schedule_debounced_sync(app);
     Ok(())
 }
 
 #[tauri::command]
-pub fn delete_streak(state: State<'_, AppState>, sync_id: String) -> Result<(), String> {
+pub fn delete_streak(app: AppHandle, state: State<'_, AppState>, sync_id: String) -> Result<(), String> {
     let db_guard = state.db.lock().map_err(|e| e.to_string())?;
     let conn = db_guard.as_ref().ok_or("Cofre bloqueado.")?;
     let now = chrono::Utc::now().timestamp_millis();
@@ -970,6 +988,8 @@ pub fn delete_streak(state: State<'_, AppState>, sync_id: String) -> Result<(), 
     )
     .map_err(|e| e.to_string())?;
     log_action(conn, "STREAK", "Eliminou uma streak");
+    drop(db_guard);
+    sync_client::schedule_debounced_sync(app);
     Ok(())
 }
 
@@ -1038,7 +1058,7 @@ pub fn get_tasks(state: State<'_, AppState>, include_archived: bool) -> Result<V
 }
 
 #[tauri::command]
-pub fn create_task(state: State<'_, AppState>, input: CreateTaskInput) -> Result<String, String> {
+pub fn create_task(app: AppHandle, state: State<'_, AppState>, input: CreateTaskInput) -> Result<String, String> {
     let name = input.name.trim();
     if name.is_empty() {
         return Err("O nome da tarefa não pode estar vazio.".into());
@@ -1079,11 +1099,13 @@ pub fn create_task(state: State<'_, AppState>, input: CreateTaskInput) -> Result
 
     tx.commit().map_err(|e| e.to_string())?;
     log_action(conn, "TAREFA_NOVA", &format!("Criou a tarefa '{name}'"));
+    drop(db_guard);
+    sync_client::schedule_debounced_sync(app);
     Ok(task_sync_id)
 }
 
 #[tauri::command]
-pub fn update_task(state: State<'_, AppState>, input: UpdateTaskInput) -> Result<(), String> {
+pub fn update_task(app: AppHandle, state: State<'_, AppState>, input: UpdateTaskInput) -> Result<(), String> {
     let name = input.name.trim();
     if name.is_empty() {
         return Err("O nome da tarefa não pode estar vazio.".into());
@@ -1143,11 +1165,14 @@ pub fn update_task(state: State<'_, AppState>, input: UpdateTaskInput) -> Result
 
     tx.commit().map_err(|e| e.to_string())?;
     log_action(conn, "TAREFA", &format!("Atualizou a tarefa '{name}'"));
+    drop(db_guard);
+    sync_client::schedule_debounced_sync(app);
     Ok(())
 }
 
 #[tauri::command]
 pub fn toggle_task(
+    app: AppHandle,
     state: State<'_, AppState>,
     sync_id: String,
     is_completed: bool,
@@ -1182,11 +1207,14 @@ pub fn toggle_task(
             task_name
         ),
     );
+    drop(db_guard);
+    sync_client::schedule_debounced_sync(app);
     Ok(())
 }
 
 #[tauri::command]
 pub fn toggle_subtask(
+    app: AppHandle,
     state: State<'_, AppState>,
     sync_id: String,
     is_completed: bool,
@@ -1206,11 +1234,13 @@ pub fn toggle_subtask(
         params![now, sync_id],
     )
     .map_err(|e| e.to_string())?;
+    drop(db_guard);
+    sync_client::schedule_debounced_sync(app);
     Ok(())
 }
 
 #[tauri::command]
-pub fn archive_task(state: State<'_, AppState>, sync_id: String, archived: bool) -> Result<(), String> {
+pub fn archive_task(app: AppHandle, state: State<'_, AppState>, sync_id: String, archived: bool) -> Result<(), String> {
     let db_guard = state.db.lock().map_err(|e| e.to_string())?;
     let conn = db_guard.as_ref().ok_or("Cofre bloqueado.")?;
     let now = chrono::Utc::now().timestamp_millis();
@@ -1219,11 +1249,13 @@ pub fn archive_task(state: State<'_, AppState>, sync_id: String, archived: bool)
         params![archived as i32, now, sync_id],
     )
     .map_err(|e| e.to_string())?;
+    drop(db_guard);
+    sync_client::schedule_debounced_sync(app);
     Ok(())
 }
 
 #[tauri::command]
-pub fn delete_task(state: State<'_, AppState>, sync_id: String) -> Result<(), String> {
+pub fn delete_task(app: AppHandle, state: State<'_, AppState>, sync_id: String) -> Result<(), String> {
     let db_guard = state.db.lock().map_err(|e| e.to_string())?;
     let conn = db_guard.as_ref().ok_or("Cofre bloqueado.")?;
     let now = chrono::Utc::now().timestamp_millis();
@@ -1233,11 +1265,14 @@ pub fn delete_task(state: State<'_, AppState>, sync_id: String) -> Result<(), St
     )
     .map_err(|e| e.to_string())?;
     log_action(conn, "TAREFA", "Eliminou uma tarefa");
+    drop(db_guard);
+    sync_client::schedule_debounced_sync(app);
     Ok(())
 }
 
 #[tauri::command]
 pub fn restore_deleted(
+    app: AppHandle,
     state: State<'_, AppState>,
     entity_type: String,
     sync_id: String,
@@ -1257,6 +1292,8 @@ pub fn restore_deleted(
         params![now, sync_id],
     )
     .map_err(|e| e.to_string())?;
+    drop(db_guard);
+    sync_client::schedule_debounced_sync(app);
     Ok(())
 }
 
@@ -1336,6 +1373,7 @@ pub fn get_tasks_in_range(
 
 #[tauri::command]
 pub fn create_week_activities(
+    app: AppHandle,
     state: State<'_, AppState>,
     items: Vec<CreateWeekActivityInput>,
 ) -> Result<(), String> {
@@ -1367,11 +1405,14 @@ pub fn create_week_activities(
     }
 
     tx.commit().map_err(|e| e.to_string())?;
+    drop(db_guard);
+    sync_client::schedule_debounced_sync(app);
     Ok(())
 }
 
 #[tauri::command]
 pub fn delete_week_series(
+    app: AppHandle,
     state: State<'_, AppState>,
     recurrence_id: String,
 ) -> Result<(), String> {
@@ -1384,6 +1425,8 @@ pub fn delete_week_series(
     )
     .map_err(|e| e.to_string())?;
     log_action(conn, "SEMANA", "Eliminou série semanal");
+    drop(db_guard);
+    sync_client::schedule_debounced_sync(app);
     Ok(())
 }
 
@@ -1422,6 +1465,7 @@ pub fn get_diary_entry(
 
 #[tauri::command]
 pub fn upsert_diary_entry(
+    app: AppHandle,
     state: State<'_, AppState>,
     date_iso: String,
     content: String,
@@ -1445,6 +1489,8 @@ pub fn upsert_diary_entry(
     )
     .map_err(|e| e.to_string())?;
     log_action(conn, "DIARIO", &format!("Guardou entrada do diário ({date_iso})"));
+    drop(db_guard);
+    sync_client::schedule_debounced_sync(app);
     Ok(())
 }
 
@@ -1515,6 +1561,7 @@ pub fn get_lists(
 
 #[tauri::command]
 pub fn upsert_list(
+    app: AppHandle,
     state: State<'_, AppState>,
     input: UpsertListInput,
 ) -> Result<String, String> {
@@ -1555,11 +1602,13 @@ pub fn upsert_list(
     .map_err(|e| e.to_string())?;
 
     log_action(conn, "LISTA", &format!("Guardou a nota '{title}'"));
+    drop(db_guard);
+    sync_client::schedule_debounced_sync(app);
     Ok(sync_id)
 }
 
 #[tauri::command]
-pub fn delete_list(state: State<'_, AppState>, sync_id: String) -> Result<(), String> {
+pub fn delete_list(app: AppHandle, state: State<'_, AppState>, sync_id: String) -> Result<(), String> {
     let db_guard = state.db.lock().map_err(|e| e.to_string())?;
     let conn = db_guard.as_ref().ok_or("Cofre bloqueado.")?;
     let now = chrono::Utc::now().timestamp_millis();
@@ -1569,6 +1618,8 @@ pub fn delete_list(state: State<'_, AppState>, sync_id: String) -> Result<(), St
     )
     .map_err(|e| e.to_string())?;
     log_action(conn, "LISTA", "Eliminou uma nota");
+    drop(db_guard);
+    sync_client::schedule_debounced_sync(app);
     Ok(())
 }
 
@@ -2064,14 +2115,19 @@ pub fn create_local_checkpoint(
 
 #[tauri::command]
 pub fn restore_local_checkpoint(
+    app: AppHandle,
     state: State<'_, AppState>,
     id: String,
 ) -> Result<ImportSummary, String> {
-    let mut db_guard = state.db.lock().map_err(|e| e.to_string())?;
-    let conn = db_guard.as_mut().ok_or("Cofre bloqueado.")?;
-    let dek_guard = state.dek.lock().map_err(|e| e.to_string())?;
-    let dek = dek_guard.as_ref().ok_or("Chave de encriptação indisponível.")?;
-    sync_client::restore_local_checkpoint(&state.app_dir, conn, dek, &id)
+    let sum = {
+        let mut db_guard = state.db.lock().map_err(|e| e.to_string())?;
+        let conn = db_guard.as_mut().ok_or("Cofre bloqueado.")?;
+        let dek_guard = state.dek.lock().map_err(|e| e.to_string())?;
+        let dek = dek_guard.as_ref().ok_or("Chave de encriptação indisponível.")?;
+        sync_client::restore_local_checkpoint(&state.app_dir, conn, dek, &id)?
+    };
+    sync_client::schedule_debounced_sync(app);
+    Ok(sum)
 }
 
 #[tauri::command]
@@ -2083,19 +2139,24 @@ pub fn get_sync_conflicts(state: State<'_, AppState>) -> Result<Vec<SyncConflict
 
 #[tauri::command]
 pub fn resolve_sync_conflicts(
+    app: AppHandle,
     state: State<'_, AppState>,
     accepted_ids: Vec<i64>,
     rejected_ids: Vec<i64>,
     merged_streak_ids: Option<Vec<i64>>,
 ) -> Result<(), String> {
-    let db_guard = state.db.lock().map_err(|e| e.to_string())?;
-    let conn = db_guard.as_ref().ok_or("Cofre bloqueado.")?;
-    sync_client::resolve_sync_conflicts(
-        conn,
-        accepted_ids,
-        rejected_ids,
-        merged_streak_ids.unwrap_or_default(),
-    )
+    {
+        let db_guard = state.db.lock().map_err(|e| e.to_string())?;
+        let conn = db_guard.as_ref().ok_or("Cofre bloqueado.")?;
+        sync_client::resolve_sync_conflicts(
+            conn,
+            accepted_ids,
+            rejected_ids,
+            merged_streak_ids.unwrap_or_default(),
+        )?;
+    }
+    sync_client::schedule_debounced_sync(app);
+    Ok(())
 }
 
 #[tauri::command]

@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { open } from "@tauri-apps/plugin-dialog";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -7,11 +8,12 @@ import {
   Flame,
   KeyRound,
   Lock,
+  Upload,
   UserPlus,
   WifiOff,
   X,
 } from "lucide-react";
-import type { BootstrapAuthDto, SyncConfigDto, VaultStatus } from "../types";
+import type { BootstrapAuthDto, ImportSummary, SyncConfigDto, VaultStatus } from "../types";
 
 type SetupResponse = {
   recovery_key: string;
@@ -56,8 +58,35 @@ export default function WelcomeAuthScreen({
   const [generatedRecoveryKey, setGeneratedRecoveryKey] = useState<string | null>(null);
   const [pendingAuthAfterRecovery, setPendingAuthAfterRecovery] = useState(false);
 
+  const [selectedBackupPath, setSelectedBackupPath] = useState<string | null>(null);
+  const [importedSummary, setImportedSummary] = useState<ImportSummary | null>(null);
+
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const pickBackupJson = async () => {
+    setError(null);
+    try {
+      const selected = await open({
+        multiple: false,
+        filters: [{ name: "MyStreaks Backup JSON", extensions: ["json"] }],
+      });
+      if (selected && !Array.isArray(selected)) {
+        setSelectedBackupPath(selected);
+      }
+    } catch (err) {
+      setError(String(err));
+    }
+  };
+
+  const applyPendingBackupIfSelected = async () => {
+    if (!selectedBackupPath) return;
+    const sum = await invoke<ImportSummary>("import_android_backup", {
+      filePath: selectedBackupPath,
+    });
+    setImportedSummary(sum);
+    setSelectedBackupPath(null);
+  };
 
   const cleanUrl = serverUrl.trim();
   const isHttps = cleanUrl.toLowerCase().startsWith("https://");
@@ -101,6 +130,7 @@ export default function WelcomeAuthScreen({
         const cfg = await invoke<SyncConfigDto>("complete_bootstrap_existing_vault", {
           password: null,
         });
+        await applyPendingBackupIfSelected();
         await onAuthenticatedComplete(cfg.key_bundle_conflict);
         return;
       }
@@ -147,6 +177,7 @@ export default function WelcomeAuthScreen({
         const cfg = await invoke<SyncConfigDto>("complete_bootstrap_existing_vault", {
           password: null,
         });
+        await applyPendingBackupIfSelected();
         await onAuthenticatedComplete(cfg.key_bundle_conflict);
         return;
       }
@@ -164,6 +195,7 @@ export default function WelcomeAuthScreen({
     if (status.is_initialized && status.is_unlocked) {
       setLoading(true);
       try {
+        await applyPendingBackupIfSelected();
         await invoke("finish_welcome_offline");
         await onFinishedOffline();
       } catch (err) {
@@ -183,6 +215,7 @@ export default function WelcomeAuthScreen({
     try {
       if (status.is_initialized) {
         await invoke("unlock_vault", { password: vaultPw });
+        await applyPendingBackupIfSelected();
         await invoke("finish_welcome_offline");
         await onFinishedOffline();
       } else {
@@ -197,6 +230,7 @@ export default function WelcomeAuthScreen({
           return;
         }
         const res = await invoke<SetupResponse>("setup_vault", { password: vaultPw });
+        await applyPendingBackupIfSelected();
         setPendingAuthAfterRecovery(false);
         setGeneratedRecoveryKey(res.recovery_key);
       }
@@ -217,6 +251,7 @@ export default function WelcomeAuthScreen({
         const cfg = await invoke<SyncConfigDto>("complete_bootstrap_existing_vault", {
           password: vaultPw,
         });
+        await applyPendingBackupIfSelected();
         await onAuthenticatedComplete(cfg.key_bundle_conflict);
         return;
       }
@@ -228,6 +263,7 @@ export default function WelcomeAuthScreen({
           newPassword: useRecoveryKey && newVaultPw.trim() ? newVaultPw.trim() : null,
           replaceExisting: replaceExistingVault,
         });
+        await applyPendingBackupIfSelected();
         await onAuthenticatedComplete(false);
       } else {
         if (vaultPw.length < 8) {
@@ -243,6 +279,7 @@ export default function WelcomeAuthScreen({
         const res = await invoke<SetupResponse>("complete_bootstrap_new_vault", {
           password: vaultPw,
         });
+        await applyPendingBackupIfSelected();
         setPendingAuthAfterRecovery(true);
         setGeneratedRecoveryKey(res.recovery_key);
       }
@@ -268,6 +305,14 @@ export default function WelcomeAuthScreen({
           <div className="rounded-xl bg-slate-950 border border-slate-700 p-4 font-mono text-base tracking-wider text-center text-amber-300 select-all">
             {generatedRecoveryKey}
           </div>
+          {importedSummary && (
+            <div className="rounded-xl bg-emerald-500/10 border border-emerald-500/30 p-3 text-xs text-emerald-300">
+              Backup Android importado: <strong>{importedSummary.streaks}</strong> streaks,{" "}
+              <strong>{importedSummary.tasks}</strong> tarefas,{" "}
+              <strong>{importedSummary.lists}</strong> listas e{" "}
+              <strong>{importedSummary.diary_entries}</strong> entradas de diário.
+            </div>
+          )}
           <button
             onClick={async () => {
               try {
@@ -407,6 +452,35 @@ export default function WelcomeAuthScreen({
             </button>
           )}
 
+          <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-3 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] font-medium text-slate-300">
+                Base de dados inicial (Backup Android .json)
+              </span>
+              {selectedBackupPath && (
+                <button
+                  type="button"
+                  onClick={() => setSelectedBackupPath(null)}
+                  className="text-[11px] text-slate-400 hover:text-white"
+                >
+                  Limpar
+                </button>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={pickBackupJson}
+              className="w-full flex items-center justify-center gap-2 rounded-lg border border-slate-700 hover:border-indigo-500/60 hover:bg-slate-800/70 px-3 py-2 text-xs font-medium text-slate-200 transition"
+            >
+              <Upload className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+              <span className="truncate">
+                {selectedBackupPath
+                  ? selectedBackupPath.split(/[/\\]/).pop()
+                  : "Selecionar MyStreaks_Backup.json (opcional)"}
+              </span>
+            </button>
+          </div>
+
           <div className="flex gap-2">
             <button
               type="button"
@@ -541,7 +615,37 @@ export default function WelcomeAuthScreen({
           )}
         </div>
 
-        <div className="border-t border-slate-800 pt-4">
+        <div className="border-t border-slate-800 pt-4 space-y-2.5">
+          <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-3 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] font-medium text-slate-300">
+                Já tens dados do Android? (Opcional)
+              </span>
+              {selectedBackupPath && (
+                <button
+                  type="button"
+                  onClick={() => setSelectedBackupPath(null)}
+                  className="text-[11px] text-slate-400 hover:text-white"
+                >
+                  Remover
+                </button>
+              )}
+            </div>
+            <button
+              type="button"
+              disabled={loading}
+              onClick={pickBackupJson}
+              className="w-full rounded-lg border border-slate-700 hover:border-indigo-500/60 hover:bg-slate-800/70 disabled:opacity-50 px-3 py-2 text-xs font-medium text-slate-200 transition flex items-center justify-center gap-2"
+            >
+              <Upload className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+              <span className="truncate">
+                {selectedBackupPath
+                  ? `Selecionado: ${selectedBackupPath.split(/[/\\]/).pop()}`
+                  : "Importar Backup Android (.json) como base"}
+              </span>
+            </button>
+          </div>
+
           <button
             type="button"
             disabled={loading}

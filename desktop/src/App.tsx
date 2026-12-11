@@ -32,6 +32,7 @@ import type {
   SyncConfigDto,
   SyncConflictDto,
   SyncPreviewDto,
+  SyncResultDto,
   SyncStatusEvent,
   TagDto,
   VaultStatus,
@@ -151,9 +152,11 @@ export default function App() {
 
   useEffect(() => {
     refreshStatus();
-    const unlistenSync = listen("sync-completed", () => {
+    const unlistenSync = listen<SyncResultDto>("sync-completed", (ev) => {
       loadTagsAndConflicts();
-      setSyncVersion((v) => v + 1);
+      if (ev.payload && (ev.payload.pulled > 0 || ev.payload.conflicts_created > 0)) {
+        setSyncVersion((v) => v + 1);
+      }
     });
     const unlistenStatus = listen<SyncStatusEvent>("sync-status", (ev) => {
       setSyncStatus(ev.payload);
@@ -359,7 +362,7 @@ export default function App() {
 
   return (
     <div className="min-h-screen flex bg-slate-950 text-slate-100">
-      <aside className="w-56 border-r border-slate-800/80 bg-slate-900/60 p-4 flex flex-col justify-between">
+      <aside className="w-56 shrink-0 h-screen sticky top-0 overflow-y-auto border-r border-slate-800/80 bg-slate-900/60 p-4 flex flex-col justify-between gap-4">
         <div>
           <div className="flex items-center gap-2.5 px-2 py-2 mb-6">
             <Flame className="w-6 h-6 text-orange-500" />

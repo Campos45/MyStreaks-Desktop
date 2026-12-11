@@ -22,6 +22,7 @@ import {
   runBackupForUser,
 } from "./backup.js";
 import { initDatabase, pool } from "./db.js";
+import { notifyUserSyncUpdated, subscribeUserSyncEvents } from "./events.js";
 import {
   cleanupOldTombstones,
   getSyncSummary,
@@ -182,12 +183,23 @@ app.post<{
     try {
       const device = request.body?.deviceName || user.deviceName;
       const forceOlder = Boolean(request.body?.forceOverwriteOlder);
-      return await pushRecords(user.sub, records, device, forceOlder);
+      const res = await pushRecords(user.sub, records, device, forceOlder);
+      if (res.applied.length > 0) {
+        notifyUserSyncUpdated(user.sub, res.latestRevision, device);
+      }
+      return res;
     } catch (err) {
       return reply.code(400).send({ error: (err as Error).message });
     }
   }
 );
+
+app.get("/sync/events", { preHandler: requireAuth }, async (request, reply) => {
+  const user = (request as AuthedRequest).user;
+  reply.hijack();
+  const cleanup = subscribeUserSyncEvents(user.sub, reply.raw);
+  request.raw.on("close", cleanup);
+});
 
 app.get("/sync/summary", { preHandler: requireAuth }, async (request) => {
   const user = (request as AuthedRequest).user;

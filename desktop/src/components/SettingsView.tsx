@@ -668,13 +668,13 @@ export default function SettingsView({
 
       {/* E2EE Sync */}
       <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5 space-y-4">
-        <div className="flex items-center justify-between">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2 text-white font-semibold">
-            <Cloud className="w-4 h-4 text-indigo-400" />
+            <Cloud className="w-4 h-4 text-indigo-400 shrink-0" />
             <h3>Sincronização E2EE (CasaOS / Tailscale)</h3>
           </div>
           {syncCfg?.is_authenticated && (
-            <span className="text-xs px-2.5 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300">
+            <span className="text-xs px-2.5 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 max-w-full truncate">
               {syncCfg.email} • rev {syncCfg.last_revision}
             </span>
           )}
@@ -874,49 +874,49 @@ export default function SettingsView({
 
         {syncCfg?.is_authenticated && (
           <div className="space-y-3">
-            <div className="flex flex-wrap gap-2">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
               <button
                 onClick={onOpenSyncPreview}
-                className="flex items-center gap-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 px-4 py-2 text-xs font-medium text-white"
+                className="flex items-center justify-center gap-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 px-3.5 py-2.5 text-xs font-medium text-white transition"
               >
-                <ShieldCheck className="w-3.5 h-3.5" />
-                {t.syncPreview}
+                <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">{t.syncPreview}</span>
               </button>
               <button
                 onClick={handleSyncNow}
                 disabled={syncing}
-                className="flex items-center gap-2 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-50 px-4 py-2 text-xs font-medium text-white"
+                className="flex items-center justify-center gap-2 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-50 px-3.5 py-2.5 text-xs font-medium text-white transition"
               >
-                <RefreshCw className={`w-3.5 h-3.5 ${syncing ? "animate-spin" : ""}`} />
-                {syncing ? "A sincronizar..." : t.syncNow}
+                <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${syncing ? "animate-spin" : ""}`} />
+                <span className="truncate">{syncing ? "A sincronizar..." : t.syncNow}</span>
               </button>
               <button
                 onClick={openCheckpoints}
-                className="flex items-center gap-2 rounded-xl bg-slate-800 hover:bg-slate-700 px-3 py-2 text-xs font-medium text-white"
+                className="flex items-center justify-center gap-2 rounded-xl bg-slate-800 hover:bg-slate-700 px-3.5 py-2.5 text-xs font-medium text-white transition"
               >
-                <History className="w-3.5 h-3.5" />
-                Pontos de Restauro Locais
+                <History className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">Pontos de Restauro</span>
               </button>
               <button
                 onClick={handleRunServerBackup}
-                className="flex items-center gap-2 rounded-xl bg-slate-800 hover:bg-slate-700 px-4 py-2 text-xs font-medium text-white"
+                className="flex items-center justify-center gap-2 rounded-xl bg-slate-800 hover:bg-slate-700 px-3.5 py-2.5 text-xs font-medium text-white transition"
               >
-                <HardDrive className="w-3.5 h-3.5" />
-                Forçar Backup no Servidor
+                <HardDrive className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">Forçar Backup Servidor</span>
               </button>
               <button
                 onClick={openDevices}
-                className="flex items-center gap-2 rounded-xl bg-slate-800 hover:bg-slate-700 px-3 py-2 text-xs font-medium text-white"
+                className="flex items-center justify-center gap-2 rounded-xl bg-slate-800 hover:bg-slate-700 px-3.5 py-2.5 text-xs font-medium text-white transition"
               >
-                <MonitorSmartphone className="w-3.5 h-3.5" />
-                {t.devicesTitle}
+                <MonitorSmartphone className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">{t.devicesTitle}</span>
               </button>
               <button
                 onClick={handleLogoutSync}
-                className="flex items-center gap-2 rounded-xl bg-slate-800 hover:bg-red-900/50 px-3 py-2 text-xs font-medium text-slate-300 hover:text-red-200"
+                className="flex items-center justify-center gap-2 rounded-xl bg-slate-800 hover:bg-red-900/50 px-3.5 py-2.5 text-xs font-medium text-slate-300 hover:text-red-200 transition"
               >
-                <LogOut className="w-3.5 h-3.5" />
-                Terminar Sessão (Logout)
+                <LogOut className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">Terminar Sessão (Logout)</span>
               </button>
             </div>
 
