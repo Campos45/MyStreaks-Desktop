@@ -86,7 +86,7 @@ export default function SettingsView({
 
   const [syncCfg, setSyncCfg] = useState<SyncConfigDto | null>(null);
   const [serverUrl, setServerUrl] = useState(
-    () => localStorage.getItem("mystreaks_server_url") || ""
+    () => localStorage.getItem("mystreaks_server_url") || import.meta.env.VITE_DEFAULT_SERVER_URL || ""
   );
   const [syncAuthMode, setSyncAuthMode] = useState<"google" | "local">("google");
   const [localUsername, setLocalUsername] = useState("");
@@ -693,9 +693,26 @@ export default function SettingsView({
         )}
 
         {syncError && (
-          <div className="rounded-xl bg-red-950/60 border border-red-500/40 p-3 text-xs text-red-200 flex items-start gap-2">
-            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-red-400" />
-            <span className="flex-1 break-words">{syncError}</span>
+          <div className="rounded-xl bg-red-950/60 border border-red-500/40 p-3 text-xs text-red-200 space-y-2">
+            <div className="flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-red-400" />
+              <span className="flex-1 break-words">{syncError}</span>
+            </div>
+            {serverUrl.trim().toLowerCase().startsWith("https://") && (
+              <button
+                type="button"
+                onClick={() => {
+                  const raw = serverUrl.trim().replace(/^https:\/\//i, "");
+                  const httpUrl = raw.includes(":") ? `http://${raw}` : `http://${raw}:8443`;
+                  setServerUrl(httpUrl);
+                  localStorage.setItem("mystreaks_server_url", httpUrl);
+                  setSyncError(null);
+                }}
+                className="px-3 py-1 rounded-lg bg-amber-600 hover:bg-amber-500 text-[11px] font-medium text-white"
+              >
+                Mudar para HTTP (Tailscale)
+              </button>
+            )}
           </div>
         )}
 
@@ -899,7 +916,7 @@ export default function SettingsView({
                 className="flex items-center gap-2 rounded-xl bg-slate-800 hover:bg-red-900/50 px-3 py-2 text-xs font-medium text-slate-300 hover:text-red-200"
               >
                 <LogOut className="w-3.5 h-3.5" />
-                Desligar Conta
+                Terminar Sessão (Logout)
               </button>
             </div>
 

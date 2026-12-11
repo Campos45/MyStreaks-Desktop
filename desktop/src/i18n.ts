@@ -37,6 +37,8 @@ export interface TranslationDict {
   syncError: string;
   syncWarning: string;
   syncPreview: string;
+  logoutAccount: string;
+  loginAccount: string;
   save: string;
   cancel: string;
   edit: string;
@@ -86,6 +88,8 @@ export const TRANSLATIONS: Record<LangCode, TranslationDict> = {
     syncError: "Erro sync",
     syncWarning: "Rever sync",
     syncPreview: "Pré-visualizar & Sincronizar",
+    logoutAccount: "Terminar Sessão",
+    loginAccount: "Iniciar Sessão",
     save: "Guardar",
     cancel: "Cancelar",
     edit: "Editar",
@@ -134,6 +138,8 @@ export const TRANSLATIONS: Record<LangCode, TranslationDict> = {
     syncError: "Sync error",
     syncWarning: "Review sync",
     syncPreview: "Preview & Sync",
+    logoutAccount: "Log out",
+    loginAccount: "Sign in",
     save: "Save",
     cancel: "Cancel",
     edit: "Edit",
@@ -182,6 +188,8 @@ export const TRANSLATIONS: Record<LangCode, TranslationDict> = {
     syncError: "Error sync",
     syncWarning: "Revisar sync",
     syncPreview: "Previsualizar y Sincronizar",
+    logoutAccount: "Cerrar sesión",
+    loginAccount: "Iniciar sesión",
     save: "Guardar",
     cancel: "Cancelar",
     edit: "Editar",
@@ -230,6 +238,8 @@ export const TRANSLATIONS: Record<LangCode, TranslationDict> = {
     syncError: "Errore sync",
     syncWarning: "Rivedi sync",
     syncPreview: "Anteprima e Sincronizza",
+    logoutAccount: "Esci",
+    loginAccount: "Accedi",
     save: "Salva",
     cancel: "Annulla",
     edit: "Modifica",
@@ -278,6 +288,8 @@ export const TRANSLATIONS: Record<LangCode, TranslationDict> = {
     syncError: "Sync-Fehler",
     syncWarning: "Sync prüfen",
     syncPreview: "Vorschau & Sync",
+    logoutAccount: "Abmelden",
+    loginAccount: "Anmelden",
     save: "Speichern",
     cancel: "Abbrechen",
     edit: "Bearbeiten",
@@ -326,6 +338,8 @@ export const TRANSLATIONS: Record<LangCode, TranslationDict> = {
     syncError: "Eşitleme hatası",
     syncWarning: "Eşitlemeyi incele",
     syncPreview: "Önizle ve Eşitle",
+    logoutAccount: "Çıkış Yap",
+    loginAccount: "Giriş Yap",
     save: "Kaydet",
     cancel: "İptal",
     edit: "Düzenle",

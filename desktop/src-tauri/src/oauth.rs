@@ -36,8 +36,14 @@ fn pkce_challenge(verifier: &str) -> String {
 }
 
 fn open_browser(auth_url: &str) -> Result<(), String> {
+    use std::process::Stdio;
     #[cfg(target_os = "linux")]
-    let status = Command::new("xdg-open").arg(auth_url).spawn();
+    let status = Command::new("xdg-open")
+        .arg(auth_url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
     #[cfg(target_os = "windows")]
     let status = Command::new("cmd").args(["/C", "start", "", auth_url]).spawn();
     #[cfg(target_os = "macos")]
@@ -120,7 +126,7 @@ pub fn run_google_loopback_pkce_code(client_id: &str) -> Result<OAuthCodeResult,
     let deadline = Instant::now() + Duration::from_secs(120);
     let mut attempts = 0usize;
     let (code, state) = loop {
-        if attempts >= 8 {
+        if attempts >= 16 {
             return Err("Callback OAuth não recebido.".into());
         }
         let mut stream = loop {
@@ -137,8 +143,8 @@ pub fn run_google_loopback_pkce_code(client_id: &str) -> Result<OAuthCodeResult,
         };
 
         let _ = stream.set_nonblocking(false);
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-        let mut buf = [0u8; 4096];
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let mut buf = [0u8; 8192];
         let n = stream.read(&mut buf).unwrap_or(0);
         if n == 0 {
             attempts += 1;
@@ -153,6 +159,7 @@ pub fn run_google_loopback_pkce_code(client_id: &str) -> Result<OAuthCodeResult,
                 "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
             let _ = stream.write_all(not_found.as_bytes());
             let _ = stream.flush();
+            let _ = stream.shutdown(std::net::Shutdown::Write);
             attempts += 1;
             continue;
         }
@@ -173,6 +180,7 @@ pub fn run_google_loopback_pkce_code(client_id: &str) -> Result<OAuthCodeResult,
         );
         let _ = stream.write_all(response.as_bytes());
         let _ = stream.flush();
+        let _ = stream.shutdown(std::net::Shutdown::Write);
 
         break result?;
     };

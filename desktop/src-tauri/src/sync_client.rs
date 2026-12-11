@@ -391,6 +391,16 @@ pub fn logout_sync(conn: &Connection) -> Result<(), String> {
     Ok(())
 }
 
+fn format_server_conn_err(base: &str, err: impl std::fmt::Display) -> String {
+    if base.starts_with("https://") {
+        format!(
+            "Erro HTTPS/TLS ao contactar o servidor ({base}): {err}. Se o servidor CasaOS corre na porta :8443 sem 'tailscale serve', usa http:// em vez de https://."
+        )
+    } else {
+        format!("Erro ao contactar o servidor ({base}): {err}")
+    }
+}
+
 pub fn get_public_auth_config(server_url: &str) -> Result<PublicAuthConfig, String> {
     let base = normalize_server_url(server_url);
     if base.is_empty() {
@@ -400,7 +410,7 @@ pub fn get_public_auth_config(server_url: &str) -> Result<PublicAuthConfig, Stri
     let resp = client
         .get(format!("{base}/auth/config"))
         .send()
-        .map_err(|e| format!("Erro ao contactar o servidor ({base}): {e}"))?;
+        .map_err(|e| format_server_conn_err(&base, e))?;
     if !resp.status().is_success() {
         return Err("Servidor não devolveu configuração (/auth/config).".into());
     }
@@ -468,7 +478,7 @@ fn post_google_code_auth(
         .post(format!("{base}/auth/google-code"))
         .json(&body)
         .send()
-        .map_err(|e| format!("Erro de ligação ao servidor: {e}"))?;
+        .map_err(|e| format_server_conn_err(base, e))?;
     if !resp.status().is_success() {
         let txt = resp.text().unwrap_or_default();
         return Err(format!("Falha na autenticação: {txt}"));
@@ -514,7 +524,7 @@ fn post_local_auth(
             "deviceName": device_name
         }))
         .send()
-        .map_err(|e| format!("Erro de ligação ao servidor: {e}"))?;
+        .map_err(|e| format_server_conn_err(base, e))?;
     if !resp.status().is_success() {
         let txt = resp.text().unwrap_or_default();
         return Err(format!("Falha na autenticação local: {txt}"));

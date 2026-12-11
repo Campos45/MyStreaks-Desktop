@@ -15,6 +15,8 @@ import {
   WifiOff,
   CheckCircle2,
   ShieldAlert,
+  LogOut,
+  LogIn,
 } from "lucide-react";
 import StreaksView from "./components/StreaksView";
 import TasksView from "./components/TasksView";
@@ -217,7 +219,20 @@ export default function App() {
 
   const handleLock = async () => {
     await invoke("lock_vault");
-    await refreshStatus();
+    await refreshStatus(false);
+  };
+
+  const handleLogout = async () => {
+    await invoke("logout_sync").catch(() => {});
+    setSyncConfig(null);
+    setShowSyncPreview(false);
+    setStartupPreviewChecked(false);
+    await refreshStatus(false);
+  };
+
+  const handleGoToLogin = async () => {
+    await invoke("reset_welcome_state").catch(() => {});
+    await refreshStatus(false);
   };
 
   if (!status) {
@@ -332,13 +347,10 @@ export default function App() {
           </button>
           <button
             type="button"
-            onClick={async () => {
-              await invoke("reset_welcome_state").catch(() => {});
-              await refreshStatus(false);
-            }}
+            onClick={handleLogout}
             className="w-full text-center text-[11px] text-slate-400 hover:text-slate-200 underline"
           >
-            Voltar ao ecrã inicial de Login / Conta
+            Terminar Sessão / Voltar ao Login
           </button>
         </div>
       </div>
@@ -432,6 +444,33 @@ export default function App() {
               <span className="px-1.5 py-0.5 rounded-md bg-amber-500/30 text-[11px]">
                 {conflicts.length}
               </span>
+            </button>
+          )}
+          {syncConfig?.is_authenticated ? (
+            <>
+              {syncConfig.email && (
+                <div
+                  title={syncConfig.email}
+                  className="px-3 py-1 text-[11px] text-slate-400 truncate"
+                >
+                  {syncConfig.email}
+                </div>
+              )}
+              <button
+                onClick={handleLogout}
+                className="w-full flex items-center gap-2 px-3 py-2 rounded-xl text-xs text-slate-300 hover:text-red-200 hover:bg-red-950/40 transition"
+              >
+                <LogOut className="w-4 h-4" />
+                {t.logoutAccount}
+              </button>
+            </>
+          ) : (
+            <button
+              onClick={handleGoToLogin}
+              className="w-full flex items-center gap-2 px-3 py-2 rounded-xl text-xs text-indigo-300 hover:text-white hover:bg-indigo-600/30 border border-indigo-500/30 transition"
+            >
+              <LogIn className="w-4 h-4" />
+              {t.loginAccount}
             </button>
           )}
           <button

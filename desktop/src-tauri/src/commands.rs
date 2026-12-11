@@ -257,6 +257,25 @@ fn clear_welcome_done(app_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn last_server_url_path(app_dir: &Path) -> PathBuf {
+    app_dir.join("last_server_url.txt")
+}
+
+fn save_last_server_url(app_dir: &Path, url: &str) {
+    let normalized = sync_client::normalize_server_url(url);
+    if !normalized.is_empty() {
+        let _ = std::fs::create_dir_all(app_dir);
+        let _ = std::fs::write(last_server_url_path(app_dir), normalized);
+    }
+}
+
+fn read_last_server_url(app_dir: &Path) -> Option<String> {
+    std::fs::read_to_string(last_server_url_path(app_dir))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 fn log_action(conn: &Connection, log_type: &str, message: &str) {
     let _ = conn.execute(
         "INSERT INTO app_logs (sync_id, type, message, created_at) VALUES (?1, ?2, ?3, ?4)",
@@ -347,10 +366,15 @@ pub fn get_vault_status(state: State<'_, AppState>) -> Result<VaultStatus, Strin
 
     let (is_authenticated, auth_email, server_url) = if let Some(conn) = db_guard.as_ref() {
         let sc = sync_client::get_sync_config(conn);
-        let s_url = if sc.server_url.is_empty() { None } else { Some(sc.server_url) };
+        let s_url = if sc.server_url.is_empty() {
+            read_last_server_url(&state.app_dir)
+        } else {
+            save_last_server_url(&state.app_dir, &sc.server_url);
+            Some(sc.server_url)
+        };
         (sc.is_authenticated, sc.email, s_url)
     } else {
-        (false, None, None)
+        (false, None, read_last_server_url(&state.app_dir))
     };
 
     if is_authenticated && !welcome_done_path(&state.app_dir).exists() {
@@ -1563,6 +1587,7 @@ pub fn get_sync_config(state: State<'_, AppState>) -> Result<SyncConfigDto, Stri
 
 #[tauri::command]
 pub fn save_server_url(state: State<'_, AppState>, server_url: String) -> Result<(), String> {
+    save_last_server_url(&state.app_dir, &server_url);
     let db_guard = state.db.lock().map_err(|e| e.to_string())?;
     let conn = db_guard.as_ref().ok_or("Cofre bloqueado.")?;
     sync_client::save_server_url(conn, &server_url)
@@ -1667,6 +1692,7 @@ pub async fn start_bootstrap_google_login(
     google_client_secret: Option<String>,
     device_name: String,
 ) -> Result<BootstrapAuthDto, String> {
+    save_last_server_url(&state.app_dir, &server_url);
     let s_url_cfg = server_url.clone();
     let cid_opt = google_client_id.clone();
     let resolved_cid = tauri::async_runtime::spawn_blocking(move || {
@@ -1743,6 +1769,7 @@ pub async fn start_bootstrap_local_auth(
     is_register: bool,
     device_name: String,
 ) -> Result<BootstrapAuthDto, String> {
+    save_last_server_url(&state.app_dir, &server_url);
     let pending = tauri::async_runtime::spawn_blocking(move || {
         sync_client::bootstrap_auth_local(&server_url, &username, &password, is_register, &device_name)
     })
@@ -1813,10 +1840,27 @@ pub fn complete_bootstrap_remote_bundle(
     secret: String,
     use_recovery_key: bool,
     new_password: Option<String>,
+    replace_existing: Option<bool>,
 ) -> Result<(), String> {
     let cfg_path = vault_config_path(&state.app_dir);
+    let db_path = db_file_path(&state.app_dir);
+    let replace = replace_existing.unwrap_or(false);
     if cfg_path.exists() {
-        return Err("Já existe um cofre inicializado neste dispositivo.".into());
+        if !replace {
+            return Err("Já existe um cofre inicializado neste dispositivo.".into());
+        }
+        {
+            let mut db_guard = state.db.lock().map_err(|e| e.to_string())?;
+            *db_guard = None;
+            let mut dek_guard = state.dek.lock().map_err(|e| e.to_string())?;
+            *dek_guard = None;
+        }
+        crypto::clear_dek_from_keyring();
+        let ts = chrono::Utc::now().timestamp_millis();
+        let _ = std::fs::rename(&cfg_path, state.app_dir.join(format!("vault.json.bak_{ts}")));
+        if db_path.exists() {
+            let _ = std::fs::rename(&db_path, state.app_dir.join(format!("mystreaks.db.bak_{ts}")));
+        }
     }
     let pending = {
         let guard = state.pending_auth.lock().map_err(|e| e.to_string())?;
@@ -1927,6 +1971,7 @@ pub async fn login_or_register_local_sync(
         "local",
         &pending.device_name,
     )?;
+    save_last_server_url(&state.app_dir, &pending.server_url);
     let cfg_path = vault_config_path(&state.app_dir);
     sync_client::ensure_or_upload_key_bundle(conn, &cfg_path)?;
     let _ = mark_welcome_done(&state.app_dir);
@@ -1962,8 +2007,9 @@ pub fn adopt_server_key_bundle(
 pub fn logout_sync(state: State<'_, AppState>) -> Result<(), String> {
     {
         let db_guard = state.db.lock().map_err(|e| e.to_string())?;
-        let conn = db_guard.as_ref().ok_or("Cofre bloqueado.")?;
-        sync_client::logout_sync(conn)?;
+        if let Some(conn) = db_guard.as_ref() {
+            let _ = sync_client::logout_sync(conn);
+        }
     }
     if let Ok(mut pending) = state.pending_auth.lock() {
         *pending = None;
