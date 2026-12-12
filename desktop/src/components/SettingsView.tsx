@@ -1189,7 +1189,14 @@ export default function SettingsView({
                     className="rounded-xl border border-slate-800 bg-slate-950/60 px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs"
                   >
                     <div>
-                      <div className="font-semibold text-white">{d.deviceName}</div>
+                      <div className="font-semibold text-white flex items-center gap-2">
+                        <span>{d.deviceName}</span>
+                        {d.isCurrent && (
+                          <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 text-[10px] font-medium">
+                            Dispositivo atual
+                          </span>
+                        )}
+                      </div>
                       <div className="text-[11px] text-slate-400">
                         Sessão criada:{" "}
                         {new Date(d.createdAt).toLocaleDateString(locale)}
@@ -1218,12 +1225,25 @@ export default function SettingsView({
                 <Trash2 className="w-5 h-5 text-red-400" />
                 <h3>{t.trash}</h3>
               </div>
-              <button
-                onClick={() => setTrashItems(null)}
-                className="text-slate-400 hover:text-white"
-              >
-                <X className="w-5 h-5" />
-              </button>
+              <div className="flex items-center gap-2">
+                {trashItems.length > 0 && (
+                  <button
+                    onClick={async () => {
+                      await invoke("empty_trash");
+                      setTrashItems([]);
+                    }}
+                    className="px-2.5 py-1 rounded-lg bg-red-600/20 hover:bg-red-600 text-red-300 hover:text-white text-xs transition"
+                  >
+                    Esvaziar Lixeira
+                  </button>
+                )}
+                <button
+                  onClick={() => setTrashItems(null)}
+                  className="text-slate-400 hover:text-white"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
             </div>
             <div className="p-5 overflow-y-auto space-y-2.5">
               {trashItems.length === 0 ? (
@@ -1243,13 +1263,30 @@ export default function SettingsView({
                         {new Date(item.deleted_at).toLocaleString(locale)}
                       </div>
                     </div>
-                    <button
-                      onClick={() => handleRestoreTrashItem(item)}
-                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white"
-                    >
-                      <RotateCcw className="w-3.5 h-3.5" />
-                      {t.restore}
-                    </button>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        onClick={() => handleRestoreTrashItem(item)}
+                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" />
+                        {t.restore}
+                      </button>
+                      <button
+                        onClick={async () => {
+                          await invoke("permanently_delete_item", {
+                            entityType: item.entity_type,
+                            syncId: item.sync_id,
+                          });
+                          setTrashItems((prev) =>
+                            prev ? prev.filter((x) => !(x.entity_type === item.entity_type && x.sync_id === item.sync_id)) : prev
+                          );
+                        }}
+                        title="Eliminar permanentemente"
+                        className="p-1.5 rounded-lg bg-red-600/20 hover:bg-red-600 text-red-300 hover:text-white transition"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
                   </div>
                 ))
               )}

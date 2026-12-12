@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
+    "test": "esbuild tests/frontend.test.mjs --bundle --platform=node --format=esm --outfile=tests/.bundle.test.mjs && node --test tests/.bundle.test.mjs; rc=$?; rm -f tests/.bundle.test.mjs; exit $rc",
     "preview": "vite preview",
     "tauri": "tauri"
   },

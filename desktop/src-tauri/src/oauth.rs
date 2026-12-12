@@ -45,7 +45,10 @@ fn open_browser(auth_url: &str) -> Result<(), String> {
         .stderr(Stdio::null())
         .spawn();
     #[cfg(target_os = "windows")]
-    let status = Command::new("cmd").args(["/C", "start", "", auth_url]).spawn();
+    let status = {
+        let escaped = auth_url.replace('&', "^&");
+        Command::new("cmd").args(["/C", "start", "", &escaped]).spawn()
+    };
     #[cfg(target_os = "macos")]
     let status = Command::new("open").arg(auth_url).spawn();
 

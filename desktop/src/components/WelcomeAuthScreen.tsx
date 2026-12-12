@@ -251,7 +251,11 @@ export default function WelcomeAuthScreen({
         const cfg = await invoke<SyncConfigDto>("complete_bootstrap_existing_vault", {
           password: vaultPw,
         });
-        await applyPendingBackupIfSelected();
+        try {
+          await applyPendingBackupIfSelected();
+        } catch (impErr) {
+          setError(`Cofre ligado, mas falhou a importação do backup JSON: ${String(impErr)}`);
+        }
         await onAuthenticatedComplete(cfg.key_bundle_conflict);
         return;
       }
@@ -263,7 +267,11 @@ export default function WelcomeAuthScreen({
           newPassword: useRecoveryKey && newVaultPw.trim() ? newVaultPw.trim() : null,
           replaceExisting: replaceExistingVault,
         });
-        await applyPendingBackupIfSelected();
+        try {
+          await applyPendingBackupIfSelected();
+        } catch (impErr) {
+          setError(`Cofre restaurado, mas falhou a importação do backup JSON: ${String(impErr)}`);
+        }
         await onAuthenticatedComplete(false);
       } else {
         if (vaultPw.length < 8) {
@@ -279,7 +287,11 @@ export default function WelcomeAuthScreen({
         const res = await invoke<SetupResponse>("complete_bootstrap_new_vault", {
           password: vaultPw,
         });
-        await applyPendingBackupIfSelected();
+        try {
+          await applyPendingBackupIfSelected();
+        } catch (impErr) {
+          setError(`Cofre criado, mas falhou a importação do backup JSON: ${String(impErr)}`);
+        }
         setPendingAuthAfterRecovery(true);
         setGeneratedRecoveryKey(res.recovery_key);
       }
@@ -674,7 +686,10 @@ export default function WelcomeAuthScreen({
               </div>
               <button
                 type="button"
-                onClick={() => setShowLocalModal(false)}
+                onClick={() => {
+                  setShowLocalModal(false);
+                  setError(null);
+                }}
                 className="text-slate-400 hover:text-white"
               >
                 <X className="w-5 h-5" />
@@ -739,7 +754,10 @@ export default function WelcomeAuthScreen({
             <div className="flex justify-end gap-2 pt-1">
               <button
                 type="button"
-                onClick={() => setShowLocalModal(false)}
+                onClick={() => {
+                  setShowLocalModal(false);
+                  setError(null);
+                }}
                 className="px-4 py-2 rounded-xl text-xs text-slate-400 hover:text-white"
               >
                 Cancelar

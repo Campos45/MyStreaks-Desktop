@@ -31,10 +31,53 @@ html:not(.dark) .border-slate-700 {
   border-color: #cbd5e1;
 }
 
-html:not(.dark) .text-white:not(.bg-indigo-600):not(.bg-orange-600):not(.bg-emerald-600):not(.bg-amber-600):not(.bg-red-600),
+html:not(.dark) .text-white:not([class*="bg-indigo-"]):not([class*="bg-orange-"]):not([class*="bg-emerald-"]):not([class*="bg-amber-"]):not([class*="bg-red-"]):not([class*="bg-sky-"]):not([class*="bg-violet-"]):not([class*="bg-blue-"]):not([class*="bg-rose-"]):not([style*="background-color"]),
 html:not(.dark) .text-slate-100,
 html:not(.dark) .text-slate-200 {
   color: #0f172a;
+}
+
+/* Preserve light text inside dark note cards & colored badges in Light Mode */
+html:not(.dark) .note-card-dark,
+html:not(.dark) .note-card-dark h3,
+html:not(.dark) .note-card-dark input,
+html:not(.dark) .note-card-dark .ProseMirror {
+  color: #f8fafc;
+}
+html:not(.dark) .note-card-dark .text-slate-300,
+html:not(.dark) .note-card-dark .text-slate-400 {
+  color: #cbd5e1;
+}
+html:not(.dark) .note-card-dark input {
+  background-color: transparent;
+}
+html:not(.dark) .bg-indigo-950\/30,
+html:not(.dark) .bg-indigo-950\/20,
+html:not(.dark) .bg-indigo-950\/15 {
+  background-color: #eef2ff;
+}
+html:not(.dark) .bg-emerald-950\/20 {
+  background-color: #ecfdf5;
+}
+html:not(.dark) .bg-red-950\/60,
+html:not(.dark) .bg-red-950\/40 {
+  background-color: #fef2f2;
+}
+html:not(.dark) .text-indigo-200,
+html:not(.dark) .text-indigo-300 {
+  color: #3730a3;
+}
+html:not(.dark) .text-red-200,
+html:not(.dark) .text-red-300 {
+  color: #991b1b;
+}
+html:not(.dark) .text-amber-200,
+html:not(.dark) .text-amber-300 {
+  color: #92400e;
+}
+html:not(.dark) .text-emerald-300,
+html:not(.dark) .text-emerald-400 {
+  color: #065f46;
 }
 
 html:not(.dark) .text-slate-300,

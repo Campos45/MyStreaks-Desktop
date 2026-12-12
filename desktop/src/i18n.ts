@@ -66,6 +66,20 @@ export interface TranslationDict {
   autoLockLabel: string;
   never: string;
   minutes: string;
+  showArchived: string;
+  newStreak: string;
+  newTask: string;
+  newNote: string;
+  add: string;
+  today: string;
+  savedEncrypted: string;
+  unsavedChanges: string;
+  dayTasksLabel: string;
+  localVersion: string;
+  remoteVersion: string;
+  allLabel: string;
+  weekdayInitials: string[];
+  weekdayShort: string[];
 }
 
 export const TRANSLATIONS: Record<LangCode, TranslationDict> = {
@@ -118,6 +132,20 @@ export const TRANSLATIONS: Record<LangCode, TranslationDict> = {
     autoLockLabel: "Bloqueio por inatividade",
     never: "Nunca",
     minutes: "min",
+    showArchived: "Mostrar arquivadas",
+    newStreak: "Nova Streak",
+    newTask: "Nova Tarefa",
+    newNote: "Nova Nota",
+    add: "Adicionar",
+    today: "Hoje",
+    savedEncrypted: "Guardado na BD encriptada",
+    unsavedChanges: "Alterações por gravar...",
+    dayTasksLabel: "Tarefas deste dia",
+    localVersion: "Versão Local (PC)",
+    remoteVersion: "Versão Remota (Servidor)",
+    allLabel: "Todas",
+    weekdayInitials: ["S", "T", "Q", "Q", "S", "S", "D"],
+    weekdayShort: ["Seg", "Ter", "Qua", "Qui", "Sex", "Sáb", "Dom"],
   },
   en: {
     streaks: "Streaks",
@@ -168,6 +196,20 @@ export const TRANSLATIONS: Record<LangCode, TranslationDict> = {
     autoLockLabel: "Auto-lock inactivity timeout",
     never: "Never",
     minutes: "min",
+    showArchived: "Show archived",
+    newStreak: "New Streak",
+    newTask: "New Task",
+    newNote: "New Note",
+    add: "Add",
+    today: "Today",
+    savedEncrypted: "Saved in encrypted DB",
+    unsavedChanges: "Unsaved changes...",
+    dayTasksLabel: "Tasks for this day",
+    localVersion: "Local Version (PC)",
+    remoteVersion: "Remote Version (Server)",
+    allLabel: "All",
+    weekdayInitials: ["M", "T", "W", "T", "F", "S", "S"],
+    weekdayShort: ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"],
   },
   es: {
     streaks: "Rachas",
@@ -218,6 +260,20 @@ export const TRANSLATIONS: Record<LangCode, TranslationDict> = {
     autoLockLabel: "Bloqueo por inactividad",
     never: "Nunca",
     minutes: "min",
+    showArchived: "Mostrar archivadas",
+    newStreak: "Nueva Racha",
+    newTask: "Nueva Tarea",
+    newNote: "Nueva Nota",
+    add: "Añadir",
+    today: "Hoy",
+    savedEncrypted: "Guardado en BD cifrada",
+    unsavedChanges: "Cambios sin guardar...",
+    dayTasksLabel: "Tareas de este día",
+    localVersion: "Versión Local (PC)",
+    remoteVersion: "Versión Remota (Servidor)",
+    allLabel: "Todas",
+    weekdayInitials: ["L", "M", "X", "J", "V", "S", "D"],
+    weekdayShort: ["Lun", "Mar", "Mié", "Jue", "Vie", "Sáb", "Dom"],
   },
   it: {
     streaks: "Serie",
@@ -268,6 +324,20 @@ export const TRANSLATIONS: Record<LangCode, TranslationDict> = {
     autoLockLabel: "Blocco per inattività",
     never: "Mai",
     minutes: "min",
+    showArchived: "Mostra archiviate",
+    newStreak: "Nuova Serie",
+    newTask: "Nuova Attività",
+    newNote: "Nuova Nota",
+    add: "Aggiungi",
+    today: "Oggi",
+    savedEncrypted: "Salvato nel DB cifrato",
+    unsavedChanges: "Modifiche non salvate...",
+    dayTasksLabel: "Attività del giorno",
+    localVersion: "Versione Locale (PC)",
+    remoteVersion: "Versione Remota (Server)",
+    allLabel: "Tutte",
+    weekdayInitials: ["L", "M", "M", "G", "V", "S", "D"],
+    weekdayShort: ["Lun", "Mar", "Mer", "Gio", "Ven", "Sab", "Dom"],
   },
   de: {
     streaks: "Serien",
@@ -318,6 +388,20 @@ export const TRANSLATIONS: Record<LangCode, TranslationDict> = {
     autoLockLabel: "Automatische Sperre nach Inaktivität",
     never: "Nie",
     minutes: "Min.",
+    showArchived: "Archivierte anzeigen",
+    newStreak: "Neue Serie",
+    newTask: "Neue Aufgabe",
+    newNote: "Neue Notiz",
+    add: "Hinzufügen",
+    today: "Heute",
+    savedEncrypted: "Verschlüsselt gespeichert",
+    unsavedChanges: "Ungespeicherte Änderungen...",
+    dayTasksLabel: "Aufgaben dieses Tages",
+    localVersion: "Lokale Version (PC)",
+    remoteVersion: "Remote-Version (Server)",
+    allLabel: "Alle",
+    weekdayInitials: ["M", "D", "M", "D", "F", "S", "S"],
+    weekdayShort: ["Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"],
   },
   tr: {
     streaks: "Seriler",
@@ -368,5 +452,19 @@ export const TRANSLATIONS: Record<LangCode, TranslationDict> = {
     autoLockLabel: "Hareketsizlikte kilitleme",
     never: "Asla",
     minutes: "dk",
+    showArchived: "Arşivlenenleri göster",
+    newStreak: "Yeni Seri",
+    newTask: "Yeni Görev",
+    newNote: "Yeni Not",
+    add: "Ekle",
+    today: "Bugün",
+    savedEncrypted: "Şifreli veritabanına kaydedildi",
+    unsavedChanges: "Kaydedilmemiş değişiklikler...",
+    dayTasksLabel: "Günün görevleri",
+    localVersion: "Yerel Sürüm (PC)",
+    remoteVersion: "Uzak Sürüm (Sunucu)",
+    allLabel: "Tümü",
+    weekdayInitials: ["P", "S", "Ç", "P", "C", "C", "P"],
+    weekdayShort: ["Pzt", "Sal", "Çar", "Per", "Cum", "Cmt", "Paz"],
   },
 };

@@ -93,8 +93,8 @@ pub fn start_notification_scheduler(app: AppHandle) {
                         }) {
                             for (sync_id, name, due_ms, mins_before) in rows.flatten() {
                                 let trigger_ms = due_ms - (mins_before as i64) * 60_000;
-                                if now_ms >= trigger_ms && now_ms < trigger_ms + 60_000 {
-                                    let key = format!("task:{}:{}", sync_id, minute_bucket);
+                                if now_ms >= trigger_ms && now_ms < trigger_ms + 30_000 {
+                                    let key = format!("task:{}:{}:{}", sync_id, trigger_ms, minute_bucket);
                                     if !sent_keys.contains(&key) {
                                         sent_keys.insert(key);
                                         let title = if mins_before > 0 {
@@ -111,9 +111,9 @@ pub fn start_notification_scheduler(app: AppHandle) {
                 }
             }
 
-            // Keep cache bounded
-            if sent_keys.len() > 500 {
-                sent_keys.clear();
+            // Retain only keys matching the current minute bucket so expired alerts never re-fire within the same minute
+            if sent_keys.len() > 100 {
+                sent_keys.retain(|k| k.ends_with(&minute_bucket));
             }
 
             for (title, body, _) in to_notify {

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   Plus,
@@ -14,6 +14,8 @@ import {
 } from "lucide-react";
 import { DATE_LOCALES, TRANSLATIONS, type LangCode } from "../i18n";
 import type { TagDto, TaskDto } from "../types";
+import { getTagColor } from "../utils/tags";
+import { useUndoToast } from "../hooks/useUndoToast";
 
 const PRIORITY_BADGE: Record<number, { label: string; cls: string }> = {
   5: { label: "★★★★★ Urgente", cls: "bg-red-500/20 text-red-300 border-red-500/30" },
@@ -35,9 +37,11 @@ function toDateTimeLocal(ms: number | null): string {
 export default function TasksView({
   tags,
   lang,
+  syncVersion = 0,
 }: {
   tags: TagDto[];
   lang: LangCode;
+  syncVersion?: number;
 }) {
   const t = TRANSLATIONS[lang];
   const [tasks, setTasks] = useState<TaskDto[]>([]);
@@ -46,6 +50,7 @@ export default function TasksView({
   const [filterTag, setFilterTag] = useState("");
   const [filterPriority, setFilterPriority] = useState<number>(0);
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const [showModal, setShowModal] = useState(false);
   const [editingTask, setEditingTask] = useState<TaskDto | null>(null);
@@ -63,20 +68,22 @@ export default function TasksView({
   const [completingTask, setCompletingTask] = useState<TaskDto | null>(null);
   const [completionNoteInput, setCompletionNoteInput] = useState("");
 
-  const [undoItem, setUndoItem] = useState<{ syncId: string; label: string } | null>(
-    null
-  );
+  const { undoItem, showUndo, clearUndo } = useUndoToast();
 
   const loadTasks = async () => {
-    const data = await invoke<TaskDto[]>("get_tasks", {
-      includeArchived: showArchived,
-    });
-    setTasks(data);
+    try {
+      const data = await invoke<TaskDto[]>("get_tasks", {
+        includeArchived: showArchived,
+      });
+      setTasks(data);
+    } catch (err) {
+      setErrorMsg(String(err));
+    }
   };
 
   useEffect(() => {
     loadTasks();
-  }, [showArchived]);
+  }, [showArchived, syncVersion]);
 
   const openCreateModal = () => {
     setEditingTask(null);
@@ -155,88 +162,133 @@ export default function TasksView({
       setCompletingTask(task);
       return;
     }
-    await invoke("toggle_task", {
-      syncId: task.sync_id,
-      isCompleted: false,
-      completionNote: null,
-    });
-    await loadTasks();
+    const prev = tasks;
+    setTasks((list) =>
+      list.map((tk) => (tk.sync_id === task.sync_id ? { ...tk, is_completed: false } : tk))
+    );
+    try {
+      await invoke("toggle_task", {
+        syncId: task.sync_id,
+        isCompleted: false,
+        completionNote: null,
+      });
+      await loadTasks();
+    } catch (err) {
+      setTasks(prev);
+      setErrorMsg(String(err));
+    }
   };
 
   const confirmCompleteTask = async (withNote: boolean) => {
     if (!completingTask) return;
-    await invoke("toggle_task", {
-      syncId: completingTask.sync_id,
-      isCompleted: true,
-      completionNote: withNote && completionNoteInput.trim() ? completionNoteInput.trim() : null,
-    });
+    const target = completingTask;
+    const note = withNote && completionNoteInput.trim() ? completionNoteInput.trim() : null;
     setCompletingTask(null);
-    await loadTasks();
+    const prev = tasks;
+    setTasks((list) =>
+      list.map((tk) =>
+        tk.sync_id === target.sync_id ? { ...tk, is_completed: true, completion_note: note } : tk
+      )
+    );
+    try {
+      await invoke("toggle_task", {
+        syncId: target.sync_id,
+        isCompleted: true,
+        completionNote: note,
+      });
+      await loadTasks();
+    } catch (err) {
+      setTasks(prev);
+      setErrorMsg(String(err));
+    }
   };
 
   const handleToggleSubtask = async (subSyncId: string, current: boolean) => {
-    await invoke("toggle_subtask", {
-      syncId: subSyncId,
-      isCompleted: !current,
-    });
-    await loadTasks();
+    const prev = tasks;
+    setTasks((list) =>
+      list.map((tk) => ({
+        ...tk,
+        subtasks: tk.subtasks.map((s) =>
+          s.sync_id === subSyncId ? { ...s, is_completed: !current } : s
+        ),
+      }))
+    );
+    try {
+      await invoke("toggle_subtask", {
+        syncId: subSyncId,
+        isCompleted: !current,
+      });
+      await loadTasks();
+    } catch (err) {
+      setTasks(prev);
+      setErrorMsg(String(err));
+    }
   };
 
   const handleArchive = async (task: TaskDto) => {
-    await invoke("archive_task", {
-      syncId: task.sync_id,
-      archived: !task.is_archived,
-    });
-    await loadTasks();
+    try {
+      await invoke("archive_task", {
+        syncId: task.sync_id,
+        archived: !task.is_archived,
+      });
+      await loadTasks();
+    } catch (err) {
+      setErrorMsg(String(err));
+    }
   };
 
   const handleDelete = async (task: TaskDto) => {
-    await invoke("delete_task", { syncId: task.sync_id });
-    setUndoItem({ syncId: task.sync_id, label: task.name });
-    setTimeout(() => {
-      setUndoItem((cur) => (cur?.syncId === task.sync_id ? null : cur));
-    }, 6000);
-    await loadTasks();
+    try {
+      await invoke("delete_task", { syncId: task.sync_id });
+      showUndo({ syncId: task.sync_id, label: task.name });
+      await loadTasks();
+    } catch (err) {
+      setErrorMsg(String(err));
+    }
   };
 
   const handleUndoDelete = async () => {
     if (!undoItem) return;
-    await invoke("restore_deleted", {
-      entityType: "task",
-      syncId: undoItem.syncId,
-    });
-    setUndoItem(null);
-    await loadTasks();
-  };
-
-  const getTagColor = (tagName: string | null) => {
-    if (!tagName) return "#64748b";
-    const found = tags.find(
-      (tg) => tg.name.toLowerCase() === tagName.toLowerCase() && tg.type === "T"
-    );
-    return found?.color || "#6366f1";
+    try {
+      await invoke("restore_deleted", {
+        entityType: "task",
+        syncId: undoItem.syncId,
+      });
+      clearUndo();
+      await loadTasks();
+    } catch (err) {
+      setErrorMsg(String(err));
+    }
   };
 
   const taskTags = tags.filter((tg) => tg.type === "T");
 
-  const filteredTasks = tasks.filter((task) => {
-    if (searchQuery.trim()) {
-      const q = searchQuery.toLowerCase();
-      const matchName = task.name.toLowerCase().includes(q);
-      const matchNotes = (task.notes || "").toLowerCase().includes(q);
-      if (!matchName && !matchNotes) return false;
-    }
-    if (filterTag && (task.tag || "").toLowerCase() !== filterTag.toLowerCase()) {
-      return false;
-    }
-    if (filterPriority > 0 && task.priority !== filterPriority) {
-      return false;
-    }
-    return true;
-  });
+  const filteredTasks = useMemo(() => {
+    return tasks.filter((task) => {
+      if (searchQuery.trim()) {
+        const q = searchQuery.toLowerCase();
+        const matchName = task.name.toLowerCase().includes(q);
+        const matchNotes = (task.notes || "").toLowerCase().includes(q);
+        if (!matchName && !matchNotes) return false;
+      }
+      if (filterTag && (task.tag || "").toLowerCase() !== filterTag.toLowerCase()) {
+        return false;
+      }
+      if (filterPriority > 0 && task.priority !== filterPriority) {
+        return false;
+      }
+      return true;
+    });
+  }, [tasks, searchQuery, filterTag, filterPriority]);
 
-  const pending = filteredTasks.filter((tk) => !tk.is_completed);
-  const completed = filteredTasks.filter((tk) => tk.is_completed);
+  const pending = useMemo(
+    () => filteredTasks.filter((tk) => !tk.is_completed),
+    [filteredTasks]
+  );
+  const completed = useMemo(
+    () => filteredTasks.filter((tk) => tk.is_completed),
+    [filteredTasks]
+  );
 
   const renderTask = (task: TaskDto) => {
     const isExpanded = !!expanded[task.sync_id];
@@ -282,7 +334,7 @@ export default function TasksView({
                 {task.tag && (
                   <span
                     className="text-[11px] px-2 py-0.5 rounded-md text-white font-medium"
-                    style={{ backgroundColor: getTagColor(task.tag) }}
+                    style={{ backgroundColor: getTagColor(tags, task.tag, "T") }}
                   >
                     {task.tag}
                   </span>
@@ -400,17 +452,26 @@ export default function TasksView({
               onChange={(e) => setShowArchived(e.target.checked)}
               className="rounded border-slate-700 bg-slate-900"
             />
-            Mostrar arquivadas
+            {t.showArchived}
           </label>
           <button
             onClick={openCreateModal}
             className="flex items-center gap-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 px-4 py-2 text-sm font-medium text-white transition"
           >
             <Plus className="w-4 h-4" />
-            Nova Tarefa
+            {t.newTask}
           </button>
         </div>
       </div>
+
+      {errorMsg && (
+        <div className="rounded-xl bg-red-500/10 border border-red-500/30 p-3 text-xs text-red-300 flex items-center justify-between">
+          <span>{errorMsg}</span>
+          <button onClick={() => setErrorMsg(null)} className="text-red-300 hover:text-white">
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
 
       {/* Search & Filters */}
       <div className="flex flex-wrap items-center gap-3">

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import DOMPurify from "dompurify";
 import { useEditor, EditorContent } from "@tiptap/react";
@@ -15,6 +15,9 @@ import {
   Italic,
   Underline,
   List,
+  ListOrdered,
+  Strikethrough,
+  Search,
   Heading1,
   Heading2,
   Undo2,
@@ -24,6 +27,8 @@ import {
 } from "lucide-react";
 import { TRANSLATIONS, type LangCode } from "../i18n";
 import type { ListDto, TagDto } from "../types";
+import { getTagColor } from "../utils/tags";
+import { useUndoToast } from "../hooks/useUndoToast";
 
 const NOTE_COLORS = [
   "#1e293b",
@@ -48,15 +53,20 @@ function isLightHex(hex: string | null): boolean {
 export default function ListsView({
   tags,
   lang,
+  syncVersion = 0,
 }: {
   tags: TagDto[];
   lang: LangCode;
+  syncVersion?: number;
 }) {
   const t = TRANSLATIONS[lang];
   const [lists, setLists] = useState<ListDto[]>([]);
   const [showArchived, setShowArchived] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [filterTag, setFilterTag] = useState("");
   const [editing, setEditing] = useState<ListDto | null>(null);
   const [isNew, setIsNew] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const [name, setName] = useState("");
   const [tag, setTag] = useState("");
@@ -64,9 +74,7 @@ export default function ListsView({
   const [isPinned, setIsPinned] = useState(false);
   const [isArchived, setIsArchived] = useState(false);
 
-  const [undoItem, setUndoItem] = useState<{ syncId: string; label: string } | null>(
-    null
-  );
+  const { undoItem, showUndo, clearUndo } = useUndoToast();
 
   const editor = useEditor({
     extensions: [
@@ -79,15 +87,27 @@ export default function ListsView({
   });
 
   const loadLists = async () => {
-    const data = await invoke<ListDto[]>("get_lists", {
-      includeArchived: showArchived,
-    });
-    setLists(data);
+    try {
+      const data = await invoke<ListDto[]>("get_lists", {
+        includeArchived: showArchived,
+      });
+      setLists(data);
+    } catch (err) {
+      setErrorMsg(String(err));
+    }
   };
 
   useEffect(() => {
     loadLists();
-  }, [showArchived]);
+  }, [showArchived, syncVersion]);
+
+  const sanitizedById = useMemo(() => {
+    const out: Record<string, string> = {};
+    for (const item of lists) {
+      out[item.sync_id] = DOMPurify.sanitize(item.content || "");
+    }
+    return out;
+  }, [lists]);
 
   const openEditor = (item: ListDto | null) => {
     if (item) {
@@ -122,52 +142,68 @@ export default function ListsView({
       return;
     }
 
-    await invoke("upsert_list", {
-      input: {
-        sync_id: editing?.sync_id ?? null,
-        name: name.trim() || "Sem título",
-        content: sanitizedHtml,
-        tag: tag.trim() || null,
-        background_color: bgColor,
-        is_pinned: isPinned,
-        is_archived: isArchived,
-      },
-    });
-    setEditing(null);
-    setIsNew(false);
-    await loadLists();
+    try {
+      await invoke("upsert_list", {
+        input: {
+          sync_id: editing?.sync_id ?? null,
+          name: name.trim() || "Sem título",
+          content: sanitizedHtml,
+          tag: tag.trim() || null,
+          background_color: bgColor,
+          is_pinned: isPinned,
+          is_archived: isArchived,
+        },
+      });
+      setEditing(null);
+      setIsNew(false);
+      await loadLists();
+    } catch (err) {
+      setErrorMsg(String(err));
+    }
   };
 
   const handleDelete = async (item: ListDto) => {
-    await invoke("delete_list", { syncId: item.sync_id });
-    setEditing(null);
-    setIsNew(false);
-    setUndoItem({ syncId: item.sync_id, label: item.name });
-    setTimeout(() => {
-      setUndoItem((cur) => (cur?.syncId === item.sync_id ? null : cur));
-    }, 6000);
-    await loadLists();
+    try {
+      await invoke("delete_list", { syncId: item.sync_id });
+      setEditing(null);
+      setIsNew(false);
+      showUndo({ syncId: item.sync_id, label: item.name });
+      await loadLists();
+    } catch (err) {
+      setErrorMsg(String(err));
+    }
   };
 
   const handleUndoDelete = async () => {
     if (!undoItem) return;
-    await invoke("restore_deleted", {
-      entityType: "list",
-      syncId: undoItem.syncId,
-    });
-    setUndoItem(null);
-    await loadLists();
-  };
-
-  const getTagColor = (tagName: string | null) => {
-    if (!tagName) return "#64748b";
-    const found = tags.find(
-      (tg) => tg.name.toLowerCase() === tagName.toLowerCase() && tg.type === "L"
-    );
-    return found?.color || "#6366f1";
+    try {
+      await invoke("restore_deleted", {
+        entityType: "list",
+        syncId: undoItem.syncId,
+      });
+      clearUndo();
+      await loadLists();
+    } catch (err) {
+      setErrorMsg(String(err));
+    }
   };
 
   const listTags = tags.filter((tg) => tg.type === "L");
+  const filteredLists = useMemo(() => {
+    return lists.filter((item) => {
+      if (filterTag && (item.tag || "").toLowerCase() !== filterTag.toLowerCase()) {
+        return false;
+      }
+      if (searchQuery.trim()) {
+        const q = searchQuery.toLowerCase();
+        const plain = (item.content || "").replace(/<[^>]+>/g, " ").toLowerCase();
+        if (!item.name.toLowerCase().includes(q) && !plain.includes(q)) {
+          return false;
+        }
+      }
+      return true;
+    });
+  }, [lists, filterTag, searchQuery]);
   const isEditorOpen = isNew || editing !== null;
   const editorLight = isLightHex(bgColor);
 
@@ -175,7 +211,7 @@ export default function ListsView({
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h2 className="text-2xl font-bold text-white">{t.lists} & Notas</h2>
+          <h2 className="text-2xl font-bold text-white">{t.lists}</h2>
           <p className="text-sm text-slate-400">
             Notas com formatação HTML compatível com a app Android
           </p>
@@ -188,25 +224,58 @@ export default function ListsView({
               onChange={(e) => setShowArchived(e.target.checked)}
               className="rounded border-slate-700 bg-slate-900"
             />
-            Mostrar arquivadas
+            {t.showArchived}
           </label>
           <button
             onClick={() => openEditor(null)}
             className="flex items-center gap-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 px-4 py-2 text-sm font-medium text-white transition"
           >
             <Plus className="w-4 h-4" />
-            Nova Nota
+            {t.newNote}
           </button>
         </div>
       </div>
 
-      {lists.length === 0 ? (
+      {errorMsg && (
+        <div className="rounded-xl bg-red-500/10 border border-red-500/30 p-3 text-xs text-red-300 flex items-center justify-between">
+          <span>{errorMsg}</span>
+          <button onClick={() => setErrorMsg(null)} className="text-red-300 hover:text-white">
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
+      <div className="flex flex-wrap items-center gap-3">
+        <div className="relative flex-1 min-w-[200px]">
+          <Search className="w-4 h-4 text-slate-500 absolute left-3 top-2.5" />
+          <input
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder={t.search}
+            className="w-full rounded-xl bg-slate-900 border border-slate-800 pl-9 pr-3 py-2 text-xs text-white"
+          />
+        </div>
+        <select
+          value={filterTag}
+          onChange={(e) => setFilterTag(e.target.value)}
+          className="rounded-xl bg-slate-900 border border-slate-800 px-3 py-2 text-xs text-white"
+        >
+          <option value="">{t.allTags}</option>
+          {listTags.map((tg) => (
+            <option key={tg.sync_id} value={tg.name}>
+              {tg.name}
+            </option>
+          ))}
+        </select>
+      </div>
+
+      {filteredLists.length === 0 ? (
         <div className="rounded-2xl border border-dashed border-slate-800 p-10 text-center text-sm text-slate-500">
           Nenhuma nota encontrada.
         </div>
       ) : (
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-          {lists.map((item) => {
+          {filteredLists.map((item) => {
             const bg = item.background_color || "#1e293b";
             const light = isLightHex(bg);
             return (
@@ -215,7 +284,7 @@ export default function ListsView({
                 onClick={() => openEditor(item)}
                 style={{ backgroundColor: bg }}
                 className={`rounded-2xl border border-slate-700/60 p-4 cursor-pointer hover:ring-2 hover:ring-indigo-500/60 transition flex flex-col justify-between gap-3 ${
-                  light ? "text-slate-900" : "text-slate-100"
+                  light ? "text-slate-900" : "note-card-dark text-slate-100"
                 } ${item.is_archived ? "opacity-65" : ""}`}
               >
                 <div className="space-y-2">
@@ -232,7 +301,7 @@ export default function ListsView({
                       light ? "text-slate-700" : "text-slate-300"
                     }`}
                     dangerouslySetInnerHTML={{
-                      __html: DOMPurify.sanitize(item.content),
+                      __html: sanitizedById[item.sync_id] ?? "",
                     }}
                   />
                 </div>
@@ -241,7 +310,7 @@ export default function ListsView({
                   <div>
                     <span
                       className="text-[11px] px-2 py-0.5 rounded-md text-white font-medium"
-                      style={{ backgroundColor: getTagColor(item.tag) }}
+                      style={{ backgroundColor: getTagColor(tags, item.tag, "L") }}
                     >
                       {item.tag}
                     </span>
@@ -273,7 +342,7 @@ export default function ListsView({
           <div
             style={{ backgroundColor: bgColor }}
             className={`max-w-2xl w-full rounded-2xl border border-slate-700 p-6 space-y-4 shadow-2xl ${
-              editorLight ? "text-slate-900" : "text-slate-100"
+              editorLight ? "text-slate-900" : "note-card-dark text-slate-100"
             }`}
           >
             <div className="flex items-center justify-between gap-3">
@@ -387,6 +456,26 @@ export default function ListsView({
                   title="Lista"
                 >
                   <List className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => editor?.chain().focus().toggleOrderedList().run()}
+                  className={`p-1.5 rounded-lg hover:bg-black/10 ${
+                    editor?.isActive("orderedList") ? "bg-black/20" : ""
+                  }`}
+                  title="Lista numerada"
+                >
+                  <ListOrdered className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => editor?.chain().focus().toggleStrike().run()}
+                  className={`p-1.5 rounded-lg hover:bg-black/10 ${
+                    editor?.isActive("strike") ? "bg-black/20" : ""
+                  }`}
+                  title="Rasurado"
+                >
+                  <Strikethrough className="w-4 h-4" />
                 </button>
                 <input
                   type="color"

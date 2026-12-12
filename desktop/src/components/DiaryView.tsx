@@ -13,7 +13,13 @@ function toIsoDate(d: Date): string {
   return `${y}-${m}-${day}`;
 }
 
-export default function DiaryView({ lang }: { lang: LangCode }) {
+export default function DiaryView({
+  lang,
+  syncVersion = 0,
+}: {
+  lang: LangCode;
+  syncVersion?: number;
+}) {
   const t = TRANSLATIONS[lang];
   const [currentMonth, setCurrentMonth] = useState(() => {
     const now = new Date();
@@ -27,6 +33,7 @@ export default function DiaryView({ lang }: { lang: LangCode }) {
   const [dirty, setDirty] = useState(false);
   const [dayTasks, setDayTasks] = useState<TaskDto[]>([]);
   const [savedBanner, setSavedBanner] = useState(false);
+  const bannerTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const selectedIso = toIsoDate(selectedDate);
   const yearMonth = `${currentMonth.getFullYear()}-${String(
@@ -101,11 +108,35 @@ export default function DiaryView({ lang }: { lang: LangCode }) {
 
   useEffect(() => {
     loadMonthIndicators();
-  }, [yearMonth]);
+  }, [yearMonth, syncVersion]);
 
   useEffect(() => {
+    // Only reload editor fields from disk when not dirty, or on date switch
     loadSelectedDay();
   }, [selectedIso]);
+
+  useEffect(() => {
+    if (syncVersion === 0) return;
+    if (!latestRef.current.dirty) {
+      loadSelectedDay();
+    } else {
+      const startMs = new Date(
+        selectedDate.getFullYear(),
+        selectedDate.getMonth(),
+        selectedDate.getDate(),
+        0, 0, 0, 0
+      ).getTime();
+      const endMs = new Date(
+        selectedDate.getFullYear(),
+        selectedDate.getMonth(),
+        selectedDate.getDate(),
+        23, 59, 59, 999
+      ).getTime();
+      invoke<TaskDto[]>("get_tasks_in_range", { startMs, endMs })
+        .then(setDayTasks)
+        .catch(() => {});
+    }
+  }, [syncVersion]);
 
   const persistEntry = async (iso: string, text: string, m: string | null) => {
     await invoke("upsert_diary_entry", {
@@ -115,8 +146,14 @@ export default function DiaryView({ lang }: { lang: LangCode }) {
     });
     setDirty(false);
     setSavedBanner(true);
-    setTimeout(() => setSavedBanner(false), 1800);
-    await loadMonthIndicators();
+    if (bannerTimerRef.current) clearTimeout(bannerTimerRef.current);
+    bannerTimerRef.current = setTimeout(() => setSavedBanner(false), 1800);
+    setMonthEntryDates((prev) => {
+      const next = new Set(prev);
+      if (text.trim() || m) next.add(iso);
+      else next.delete(iso);
+      return next;
+    });
   };
 
   // Debounced auto-save when user edits
@@ -128,9 +165,10 @@ export default function DiaryView({ lang }: { lang: LangCode }) {
     return () => clearTimeout(timer);
   }, [dirty, content, mood, selectedIso]);
 
-  // Save on unmount if dirty
+  // Save on unmount if dirty + clear banner timer
   useEffect(() => {
     return () => {
+      if (bannerTimerRef.current) clearTimeout(bannerTimerRef.current);
       const snap = latestRef.current;
       if (snap.dirty) {
         invoke("upsert_diary_entry", {
@@ -153,7 +191,7 @@ export default function DiaryView({ lang }: { lang: LangCode }) {
     await invoke("toggle_task", {
       syncId: task.sync_id,
       isCompleted: !task.is_completed,
-      completionNote: null,
+      completionNote: task.is_completed ? null : task.completion_note ?? null,
     });
     await loadSelectedDay();
   };
@@ -216,7 +254,7 @@ export default function DiaryView({ lang }: { lang: LangCode }) {
           </div>
 
           <div className="grid grid-cols-7 gap-1 text-center text-[11px] text-slate-500 font-medium">
-            {["S", "T", "Q", "Q", "S", "S", "D"].map((d, i) => (
+            {t.weekdayInitials.map((d, i) => (
               <div key={i}>{d}</div>
             ))}
           </div>
@@ -316,10 +354,10 @@ export default function DiaryView({ lang }: { lang: LangCode }) {
             <div className="flex items-center justify-between">
               {savedBanner ? (
                 <span className="flex items-center gap-1.5 text-xs text-emerald-400">
-                  <CheckCircle2 className="w-4 h-4" /> Guardado na BD encriptada
+                  <CheckCircle2 className="w-4 h-4" /> {t.savedEncrypted}
                 </span>
               ) : dirty ? (
-                <span className="text-xs text-slate-400">Alterações por gravar...</span>
+                <span className="text-xs text-slate-400">{t.unsavedChanges}</span>
               ) : (
                 <span />
               )}
@@ -336,7 +374,7 @@ export default function DiaryView({ lang }: { lang: LangCode }) {
           {dayTasks.length > 0 && (
             <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5 space-y-3">
               <h4 className="text-sm font-semibold text-white">
-                Tarefas deste dia ({dayTasks.length})
+                {t.dayTasksLabel} ({dayTasks.length})
               </h4>
               <div className="space-y-2">
                 {dayTasks.map((tk) => (

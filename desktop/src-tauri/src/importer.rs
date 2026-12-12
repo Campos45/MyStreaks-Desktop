@@ -201,7 +201,9 @@ pub fn import_backup_json(conn: &mut Connection, raw: &str) -> Result<ImportSumm
                     "INSERT INTO tags (sync_id, name, color, type, updated_at, is_dirty)
                      VALUES (?1, ?2, ?3, ?4, ?5, 1)
                      ON CONFLICT(sync_id) DO UPDATE SET
+                        name = excluded.name,
                         color = excluded.color,
+                        type = excluded.type,
                         updated_at = excluded.updated_at,
                         deleted_at = NULL,
                         is_dirty = 1",
@@ -238,6 +240,8 @@ pub fn import_backup_json(conn: &mut Connection, raw: &str) -> Result<ImportSumm
                     updated_at, is_dirty
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 1)
                  ON CONFLICT(sync_id) DO UPDATE SET
+                    name = excluded.name,
+                    type = excluded.type,
                     is_archived = excluded.is_archived,
                     order_index = excluded.order_index,
                     remind_hour = excluded.remind_hour,
@@ -297,6 +301,7 @@ pub fn import_backup_json(conn: &mut Connection, raw: &str) -> Result<ImportSumm
                     completion_note, updated_at, is_dirty
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 1)
                  ON CONFLICT(sync_id) DO UPDATE SET
+                    name = excluded.name,
                     is_completed = excluded.is_completed,
                     completion_date = excluded.completion_date,
                     priority = excluded.priority,
@@ -349,7 +354,9 @@ pub fn import_backup_json(conn: &mut Connection, raw: &str) -> Result<ImportSumm
                     "INSERT INTO subtasks (sync_id, task_sync_id, name, is_completed, order_index, updated_at)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                      ON CONFLICT(sync_id) DO UPDATE SET
+                        name = excluded.name,
                         is_completed = excluded.is_completed,
+                        order_index = excluded.order_index,
                         updated_at = excluded.updated_at,
                         deleted_at = NULL",
                     params![
@@ -387,6 +394,7 @@ pub fn import_backup_json(conn: &mut Connection, raw: &str) -> Result<ImportSumm
                     is_pinned, order_index, is_archived, updated_at, is_dirty
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1)
                  ON CONFLICT(sync_id) DO UPDATE SET
+                    name = excluded.name,
                     content = excluded.content,
                     tag = excluded.tag,
                     background_color = excluded.background_color,
@@ -460,8 +468,9 @@ pub fn import_backup_json(conn: &mut Connection, raw: &str) -> Result<ImportSumm
 
 fn iso_date_to_millis(date_iso: &str) -> i64 {
     if let Ok(nd) = chrono::NaiveDate::parse_from_str(date_iso, "%Y-%m-%d") {
-        if let Some(naive_dt) = nd.and_hms_opt(0, 0, 0) {
-            if let Some(local_dt) = Local.from_local_datetime(&naive_dt).single() {
+        // Use 12:00:00 midday with earliest() fallback to avoid DST midnight gaps returning 0
+        if let Some(naive_dt) = nd.and_hms_opt(12, 0, 0) {
+            if let Some(local_dt) = Local.from_local_datetime(&naive_dt).earliest() {
                 return local_dt.timestamp_millis();
             }
         }
@@ -531,51 +540,62 @@ pub fn export_backup_json(conn: &Connection) -> Result<String, String> {
 
     let mut tasks = Vec::new();
     {
+        let mut sub_map: std::collections::HashMap<String, Vec<AndroidSubTask>> =
+            std::collections::HashMap::new();
+        {
+            let mut sub_stmt = conn
+                .prepare("SELECT task_sync_id, sync_id, name, is_completed FROM subtasks WHERE deleted_at IS NULL ORDER BY order_index ASC")
+                .map_err(|e| e.to_string())?;
+            let sub_rows = sub_stmt
+                .query_map([], |sr| {
+                    Ok((
+                        sr.get::<_, String>(0)?,
+                        AndroidSubTask {
+                            sync_id: Some(sr.get(1)?),
+                            name: sr.get(2)?,
+                            is_completed: sr.get::<_, i32>(3)? != 0,
+                        },
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
+            for (task_sid, sub) in sub_rows.flatten() {
+                sub_map.entry(task_sid).or_default().push(sub);
+            }
+        }
+
         let mut stmt = conn
             .prepare(
                 "SELECT sync_id, name, is_completed, completion_date, priority, tag, order_index, notes, due_date, end_date, reminder_minutes_before, recurrence_id, is_archived, completion_note
                  FROM tasks WHERE deleted_at IS NULL",
             )
             .map_err(|e| e.to_string())?;
-        let mut sub_stmt = conn
-            .prepare("SELECT sync_id, name, is_completed FROM subtasks WHERE task_sync_id = ?1 AND deleted_at IS NULL ORDER BY order_index ASC")
-            .map_err(|e| e.to_string())?;
 
         let rows = stmt
             .query_map([], |r| {
                 let sync_id: String = r.get(0)?;
-                Ok((
-                    sync_id.clone(),
-                    AndroidTask {
-                        sync_id: Some(sync_id),
-                        name: r.get(1)?,
-                        is_completed: r.get::<_, i32>(2)? != 0,
-                        completion_date: r.get(3)?,
-                        sub_tasks: Vec::new(),
-                        priority: r.get(4)?,
-                        tag: r.get(5)?,
-                        order_index: r.get(6)?,
-                        notes: r.get(7)?,
-                        due_date: r.get(8)?,
-                        end_date: r.get(9)?,
-                        reminder_minutes_before: r.get(10)?,
-                        recurrence_id: r.get(11)?,
-                        is_archived: r.get::<_, i32>(12)? != 0,
-                        completion_note: r.get(13)?,
-                    },
-                ))
+                Ok(AndroidTask {
+                    sync_id: Some(sync_id),
+                    name: r.get(1)?,
+                    is_completed: r.get::<_, i32>(2)? != 0,
+                    completion_date: r.get(3)?,
+                    sub_tasks: Vec::new(),
+                    priority: r.get(4)?,
+                    tag: r.get(5)?,
+                    order_index: r.get(6)?,
+                    notes: r.get(7)?,
+                    due_date: r.get(8)?,
+                    end_date: r.get(9)?,
+                    reminder_minutes_before: r.get(10)?,
+                    recurrence_id: r.get(11)?,
+                    is_archived: r.get::<_, i32>(12)? != 0,
+                    completion_note: r.get(13)?,
+                })
             })
             .map_err(|e| e.to_string())?;
 
-        for (sync_id, mut task) in rows.flatten() {
-            if let Ok(sub_rows) = sub_stmt.query_map([sync_id], |sr| {
-                Ok(AndroidSubTask {
-                    sync_id: Some(sr.get(0)?),
-                    name: sr.get(1)?,
-                    is_completed: sr.get::<_, i32>(2)? != 0,
-                })
-            }) {
-                task.sub_tasks = sub_rows.flatten().collect();
+        for mut task in rows.flatten() {
+            if let Some(ref sid) = task.sync_id {
+                task.sub_tasks = sub_map.remove(sid).unwrap_or_default();
             }
             tasks.push(task);
         }

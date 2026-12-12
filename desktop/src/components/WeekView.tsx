@@ -13,8 +13,7 @@ import {
 } from "lucide-react";
 import { DATE_LOCALES, TRANSLATIONS, type LangCode } from "../i18n";
 import type { TaskDto } from "../types";
-
-const DAY_NAMES = ["Seg", "Ter", "Qua", "Qui", "Sex", "Sáb", "Dom"];
+import { useUndoToast } from "../hooks/useUndoToast";
 
 function getMonday(d: Date): Date {
   const date = new Date(d.getFullYear(), d.getMonth(), d.getDate());
@@ -39,7 +38,13 @@ function isSameDay(a: Date, b: Date): boolean {
   );
 }
 
-export default function WeekView({ lang }: { lang: LangCode }) {
+export default function WeekView({
+  lang,
+  syncVersion = 0,
+}: {
+  lang: LangCode;
+  syncVersion?: number;
+}) {
   const t = TRANSLATIONS[lang];
   const [weekStart, setWeekStart] = useState<Date>(() => getMonday(new Date()));
   const [activities, setActivities] = useState<TaskDto[]>([]);
@@ -57,9 +62,7 @@ export default function WeekView({ lang }: { lang: LangCode }) {
   const [error, setError] = useState<string | null>(null);
 
   const [deleteTarget, setDeleteTarget] = useState<TaskDto | null>(null);
-  const [undoItem, setUndoItem] = useState<{ syncId: string; label: string } | null>(
-    null
-  );
+  const { undoItem, showUndo, clearUndo } = useUndoToast();
 
   const days = useMemo(() => {
     return Array.from({ length: 7 }, (_, i) => {
@@ -100,7 +103,20 @@ export default function WeekView({ lang }: { lang: LangCode }) {
 
   useEffect(() => {
     loadActivities();
-  }, [weekStart]);
+  }, [weekStart, syncVersion]);
+
+  const activitiesByDayKey = useMemo(() => {
+    const map = new Map<string, TaskDto[]>();
+    for (const a of activities) {
+      if (!a.due_date) continue;
+      const d = new Date(a.due_date);
+      const key = `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+      const list = map.get(key) ?? [];
+      list.push(a);
+      map.set(key, list);
+    }
+    return map;
+  }, [activities]);
 
   const openAddModal = (dayIdx: number) => {
     setEditingItem(null);
@@ -224,12 +240,23 @@ export default function WeekView({ lang }: { lang: LangCode }) {
   };
 
   const handleToggle = async (task: TaskDto) => {
-    await invoke("toggle_task", {
-      syncId: task.sync_id,
-      isCompleted: !task.is_completed,
-      completionNote: null,
-    });
-    await loadActivities();
+    const prev = activities;
+    setActivities((list) =>
+      list.map((tk) =>
+        tk.sync_id === task.sync_id ? { ...tk, is_completed: !tk.is_completed } : tk
+      )
+    );
+    try {
+      await invoke("toggle_task", {
+        syncId: task.sync_id,
+        isCompleted: !task.is_completed,
+        completionNote: null,
+      });
+      await loadActivities();
+    } catch (err) {
+      setActivities(prev);
+      setError(String(err));
+    }
   };
 
   const handleDeleteRequest = async (task: TaskDto) => {
@@ -241,29 +268,38 @@ export default function WeekView({ lang }: { lang: LangCode }) {
   };
 
   const deleteSingle = async (task: TaskDto) => {
-    await invoke("delete_task", { syncId: task.sync_id });
-    setDeleteTarget(null);
-    setUndoItem({ syncId: task.sync_id, label: task.name });
-    setTimeout(() => {
-      setUndoItem((cur) => (cur?.syncId === task.sync_id ? null : cur));
-    }, 6000);
-    await loadActivities();
+    try {
+      await invoke("delete_task", { syncId: task.sync_id });
+      setDeleteTarget(null);
+      showUndo({ syncId: task.sync_id, label: task.name });
+      await loadActivities();
+    } catch (err) {
+      setError(String(err));
+    }
   };
 
   const deleteSeries = async (recurrenceId: string) => {
-    await invoke("delete_week_series", { recurrenceId });
-    setDeleteTarget(null);
-    await loadActivities();
+    try {
+      await invoke("delete_week_series", { recurrenceId });
+      setDeleteTarget(null);
+      await loadActivities();
+    } catch (err) {
+      setError(String(err));
+    }
   };
 
   const handleUndoDelete = async () => {
     if (!undoItem) return;
-    await invoke("restore_deleted", {
-      entityType: "task",
-      syncId: undoItem.syncId,
-    });
-    setUndoItem(null);
-    await loadActivities();
+    try {
+      await invoke("restore_deleted", {
+        entityType: "task",
+        syncId: undoItem.syncId,
+      });
+      clearUndo();
+      await loadActivities();
+    } catch (err) {
+      setError(String(err));
+    }
   };
 
   const today = new Date();
@@ -300,7 +336,7 @@ export default function WeekView({ lang }: { lang: LangCode }) {
             onClick={() => setWeekStart(getMonday(new Date()))}
             className="px-3 py-2 rounded-xl border border-slate-800 bg-slate-900 text-xs font-medium text-slate-300 hover:text-white"
           >
-            Hoje
+            {t.today}
           </button>
           <button
             onClick={() => {
@@ -317,7 +353,7 @@ export default function WeekView({ lang }: { lang: LangCode }) {
             className="ml-2 flex items-center gap-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 px-4 py-2 text-sm font-medium text-white transition"
           >
             <Plus className="w-4 h-4" />
-            Adicionar
+            {t.add}
           </button>
         </div>
       </div>
@@ -325,9 +361,8 @@ export default function WeekView({ lang }: { lang: LangCode }) {
       <div className="grid grid-cols-1 md:grid-cols-7 gap-3">
         {days.map((day, idx) => {
           const isToday = isSameDay(day, today);
-          const dayItems = activities.filter(
-            (a) => a.due_date && isSameDay(new Date(a.due_date), day)
-          );
+          const dayKey = `${day.getFullYear()}-${day.getMonth()}-${day.getDate()}`;
+          const dayItems = activitiesByDayKey.get(dayKey) ?? [];
 
           return (
             <div
@@ -341,7 +376,7 @@ export default function WeekView({ lang }: { lang: LangCode }) {
               <div className="flex items-center justify-between pb-2 border-b border-slate-800/80">
                 <div>
                   <div className="text-xs font-semibold text-slate-400">
-                    {DAY_NAMES[idx]}
+                    {t.weekdayShort[idx]}
                   </div>
                   <div
                     className={`text-sm font-bold ${
@@ -551,7 +586,7 @@ export default function WeekView({ lang }: { lang: LangCode }) {
                     Dias da semana
                   </label>
                   <div className="flex flex-wrap gap-1.5">
-                    {DAY_NAMES.map((label, idx) => {
+                    {t.weekdayShort.map((label, idx) => {
                       const active = repeatDays.includes(idx);
                       return (
                         <button

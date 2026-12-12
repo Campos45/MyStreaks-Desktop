@@ -12,6 +12,8 @@ pub fn open_encrypted_db(db_path: &Path, dek: &[u8; 32]) -> Result<Connection, S
         "
         PRAGMA foreign_keys = ON;
         PRAGMA journal_mode = WAL;
+        PRAGMA synchronous = NORMAL;
+        PRAGMA busy_timeout = 5000;
 
         CREATE TABLE IF NOT EXISTS streaks (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -130,6 +132,31 @@ pub fn open_encrypted_db(db_path: &Path, dek: &[u8; 32]) -> Result<Connection, S
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL
         );
+
+        CREATE INDEX IF NOT EXISTS idx_subtasks_task
+            ON subtasks (task_sync_id, deleted_at, order_index);
+        CREATE INDEX IF NOT EXISTS idx_tasks_active
+            ON tasks (deleted_at, is_archived, due_date);
+        CREATE INDEX IF NOT EXISTS idx_tasks_dirty
+            ON tasks (is_dirty);
+        CREATE INDEX IF NOT EXISTS idx_streaks_active
+            ON streaks (deleted_at, is_archived);
+        CREATE INDEX IF NOT EXISTS idx_streaks_dirty
+            ON streaks (is_dirty);
+        CREATE INDEX IF NOT EXISTS idx_lists_active
+            ON lists (deleted_at, is_archived);
+        CREATE INDEX IF NOT EXISTS idx_lists_dirty
+            ON lists (is_dirty);
+        CREATE INDEX IF NOT EXISTS idx_tags_deleted
+            ON tags (deleted_at);
+        CREATE INDEX IF NOT EXISTS idx_tags_dirty
+            ON tags (is_dirty);
+        CREATE INDEX IF NOT EXISTS idx_diary_deleted
+            ON diary_entries (deleted_at);
+        CREATE INDEX IF NOT EXISTS idx_diary_dirty
+            ON diary_entries (is_dirty);
+        CREATE INDEX IF NOT EXISTS idx_conflicts_resolved
+            ON sync_conflicts (resolved, entity_type, entity_sync_id);
         ",
     )
     .map_err(|e| format!("Schema initialization failed: {e}"))?;

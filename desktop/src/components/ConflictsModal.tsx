@@ -231,7 +231,7 @@ export default function ConflictsModal({
                     }`}
                   >
                     <div className="font-semibold text-slate-400 mb-1">
-                      Versão Local (PC)
+                      {t.localVersion}
                     </div>
                     {localLines.map((ln, idx) => (
                       <div key={idx} className="text-slate-200 truncate">
@@ -247,7 +247,7 @@ export default function ConflictsModal({
                     }`}
                   >
                     <div className="font-semibold text-indigo-400 mb-1">
-                      Versão Remota (Servidor)
+                      {t.remoteVersion}
                     </div>
                     {remoteLines.map((ln, idx) => (
                       <div key={idx} className="text-slate-200 truncate">

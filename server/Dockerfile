@@ -12,6 +12,7 @@ ENV NODE_ENV=production
 COPY package*.json ./
 RUN npm ci --omit=dev
 COPY --from=builder /app/dist ./dist
-RUN mkdir -p /app/backups
+RUN mkdir -p /app/backups && chown -R node:node /app
+USER node
 EXPOSE 8443
 CMD ["node", "dist/index.js"]

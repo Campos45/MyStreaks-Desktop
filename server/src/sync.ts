@@ -27,12 +27,8 @@ export interface ConflictRecord {
   remoteDeletedAt: number | null;
 }
 
-export async function pushRecords(
-  userId: string,
-  records: PushRecordInput[],
-  deviceName?: string,
-  forceOverwriteOlder = false
-): Promise<{ applied: AppliedRecord[]; conflicts: ConflictRecord[]; latestRevision: number }> {
+export function validateAndDeduplicatePushRecords(records: PushRecordInput[]): PushRecordInput[] {
+  const dedup = new Map<string, PushRecordInput>();
   for (const rec of records) {
     if (!VALID_ENTITY_TYPES.has(rec.entityType)) {
       throw new Error(`entityType inválido: ${rec.entityType}`);
@@ -40,8 +36,18 @@ export async function pushRecords(
     if (!rec.syncId || typeof rec.syncId !== "string" || rec.syncId.length > 128) {
       throw new Error("syncId inválido.");
     }
-    if (!Number.isFinite(rec.baseRevision) || rec.baseRevision < 0) {
+    if (!Number.isInteger(rec.baseRevision) || rec.baseRevision < 0) {
       throw new Error("baseRevision inválido.");
+    }
+    if (!Number.isSafeInteger(rec.updatedAt) || rec.updatedAt < 0) {
+      throw new Error("updatedAt inválido.");
+    }
+    if (
+      rec.deletedAt !== null &&
+      rec.deletedAt !== undefined &&
+      (!Number.isSafeInteger(rec.deletedAt) || rec.deletedAt < 0)
+    ) {
+      throw new Error("deletedAt inválido.");
     }
     if (
       !rec.ciphertextB64 ||
@@ -50,7 +56,21 @@ export async function pushRecords(
     ) {
       throw new Error("ciphertextB64 inválido ou excede 1 MB.");
     }
+    dedup.set(`${rec.entityType}:${rec.syncId}`, {
+      ...rec,
+      deletedAt: rec.deletedAt ?? null,
+    });
   }
+  return Array.from(dedup.values());
+}
+
+export async function pushRecords(
+  userId: string,
+  records: PushRecordInput[],
+  deviceName?: string,
+  forceOverwriteOlder = false
+): Promise<{ applied: AppliedRecord[]; conflicts: ConflictRecord[]; latestRevision: number }> {
+  const normalizedRecords = validateAndDeduplicatePushRecords(records);
 
   const client = await pool.connect();
   try {
@@ -68,10 +88,10 @@ export async function pushRecords(
     const applied: AppliedRecord[] = [];
     const conflicts: ConflictRecord[] = [];
 
-    if (records.length > 0) {
+    if (normalizedRecords.length > 0) {
       // Batch-fetch all existing rows for the incoming keys in one query (avoiding N+1)
-      const entityTypes = records.map((r) => r.entityType);
-      const syncIds = records.map((r) => r.syncId);
+      const entityTypes = normalizedRecords.map((r) => r.entityType);
+      const syncIds = normalizedRecords.map((r) => r.syncId);
       const existingRes = await client.query<{
         entity_type: string;
         sync_id: string;
@@ -116,7 +136,7 @@ export async function pushRecords(
         deletedAt: number | null;
       }> = [];
 
-      for (const rec of records) {
+      for (const rec of normalizedRecords) {
         const key = `${rec.entityType}:${rec.syncId}`;
         const existing = existingMap.get(key);
         const isOlderThanServer =
@@ -189,11 +209,6 @@ export async function pushRecords(
         "UPDATE users SET next_revision = $1, last_sync_at = $2, last_sync_device = COALESCE($3, last_sync_device) WHERE id = $4",
         [currentRev, nowMs, cleanDevice, userId]
       );
-    } else {
-      await client.query("UPDATE users SET next_revision = $1 WHERE id = $2", [
-        currentRev,
-        userId,
-      ]);
     }
     await client.query("COMMIT");
 
@@ -224,47 +239,57 @@ export async function pullRecords(
   hasMore: boolean;
 }> {
   const safeLimit = Math.min(Math.max(1, Math.floor(limit)), 500);
-  const userRow = await pool.query<{ next_revision: string }>(
-    "SELECT next_revision FROM users WHERE id = $1",
-    [userId]
-  );
-  const latestRevision = userRow.rows.length > 0 ? Number(userRow.rows[0].next_revision) : 0;
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+    const userRow = await client.query<{ next_revision: string }>(
+      "SELECT next_revision FROM users WHERE id = $1",
+      [userId]
+    );
+    const latestRevision = userRow.rows.length > 0 ? Number(userRow.rows[0].next_revision) : 0;
 
-  const res = await pool.query<{
-    entity_type: string;
-    sync_id: string;
-    revision: string;
-    ciphertext_b64: string;
-    updated_at: string;
-    deleted_at: string | null;
-  }>(
-    `SELECT entity_type, sync_id, revision, ciphertext_b64, updated_at, deleted_at
-     FROM encrypted_records
-     WHERE user_id = $1 AND revision > $2
-     ORDER BY revision ASC
-     LIMIT $3`,
-    [userId, sinceRevision, safeLimit + 1]
-  );
+    const res = await client.query<{
+      entity_type: string;
+      sync_id: string;
+      revision: string;
+      ciphertext_b64: string;
+      updated_at: string;
+      deleted_at: string | null;
+    }>(
+      `SELECT entity_type, sync_id, revision, ciphertext_b64, updated_at, deleted_at
+       FROM encrypted_records
+       WHERE user_id = $1 AND revision > $2
+       ORDER BY revision ASC
+       LIMIT $3`,
+      [userId, sinceRevision, safeLimit + 1]
+    );
+    await client.query("COMMIT");
 
-  const hasMore = res.rows.length > safeLimit;
-  const pageRows = hasMore ? res.rows.slice(0, safeLimit) : res.rows;
-  const lastReturnedRevision = hasMore
-    ? Number(pageRows[pageRows.length - 1].revision)
-    : latestRevision;
+    const hasMore = res.rows.length > safeLimit;
+    const pageRows = hasMore ? res.rows.slice(0, safeLimit) : res.rows;
+    const lastReturnedRevision = hasMore
+      ? Number(pageRows[pageRows.length - 1].revision)
+      : latestRevision;
 
-  return {
-    latestRevision,
-    lastReturnedRevision,
-    hasMore,
-    records: pageRows.map((r) => ({
-      entityType: r.entity_type,
-      syncId: r.sync_id,
-      revision: Number(r.revision),
-      ciphertextB64: r.ciphertext_b64,
-      updatedAt: Number(r.updated_at),
-      deletedAt: r.deleted_at ? Number(r.deleted_at) : null,
-    })),
-  };
+    return {
+      latestRevision,
+      lastReturnedRevision,
+      hasMore,
+      records: pageRows.map((r) => ({
+        entityType: r.entity_type,
+        syncId: r.sync_id,
+        revision: Number(r.revision),
+        ciphertextB64: r.ciphertext_b64,
+        updatedAt: Number(r.updated_at),
+        deletedAt: r.deleted_at ? Number(r.deleted_at) : null,
+      })),
+    };
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
 }
 
 export async function getSyncSummary(userId: string): Promise<{
@@ -276,27 +301,39 @@ export async function getSyncSummary(userId: string): Promise<{
   deletedRecords: number;
   byType: Record<string, number>;
 }> {
-  const userRow = await pool.query<{
-    next_revision: string;
-    last_sync_at: string | null;
-    last_sync_device: string | null;
-  }>("SELECT next_revision, last_sync_at, last_sync_device FROM users WHERE id = $1", [userId]);
+  const client = await pool.connect();
+  let userRow;
+  let countsRes;
+  try {
+    await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+    userRow = await client.query<{
+      next_revision: string;
+      last_sync_at: string | null;
+      last_sync_device: string | null;
+    }>("SELECT next_revision, last_sync_at, last_sync_device FROM users WHERE id = $1", [userId]);
 
-  const countsRes = await pool.query<{
-    entity_type: string;
-    active_cnt: string;
-    deleted_cnt: string;
-    max_ua: string | null;
-  }>(
-    `SELECT entity_type,
-            COUNT(*) FILTER (WHERE deleted_at IS NULL) AS active_cnt,
-            COUNT(*) FILTER (WHERE deleted_at IS NOT NULL) AS deleted_cnt,
-            MAX(updated_at) AS max_ua
-     FROM encrypted_records
-     WHERE user_id = $1
-     GROUP BY entity_type`,
-    [userId]
-  );
+    countsRes = await client.query<{
+      entity_type: string;
+      active_cnt: string;
+      deleted_cnt: string;
+      max_ua: string | null;
+    }>(
+      `SELECT entity_type,
+              COUNT(*) FILTER (WHERE deleted_at IS NULL) AS active_cnt,
+              COUNT(*) FILTER (WHERE deleted_at IS NOT NULL) AS deleted_cnt,
+              MAX(updated_at) AS max_ua
+       FROM encrypted_records
+       WHERE user_id = $1
+       GROUP BY entity_type`,
+      [userId]
+    );
+    await client.query("COMMIT");
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
 
   const byType: Record<string, number> = {
     streak: 0,
@@ -340,9 +377,20 @@ export async function getSyncSummary(userId: string): Promise<{
 
 export async function cleanupOldTombstones(retentionDays = 90): Promise<number> {
   const cutoff = Date.now() - retentionDays * 24 * 60 * 60 * 1000;
-  const res = await pool.query(
-    "DELETE FROM encrypted_records WHERE deleted_at IS NOT NULL AND deleted_at < $1",
-    [cutoff]
-  );
-  return res.rowCount ?? 0;
+  let totalDeleted = 0;
+  while (true) {
+    const res = await pool.query(
+      `DELETE FROM encrypted_records
+       WHERE ctid IN (
+         SELECT ctid FROM encrypted_records
+         WHERE deleted_at IS NOT NULL AND deleted_at < $1
+         LIMIT 5000
+       )`,
+      [cutoff]
+    );
+    const count = res.rowCount ?? 0;
+    totalDeleted += count;
+    if (count < 5000) break;
+  }
+  return totalDeleted;
 }

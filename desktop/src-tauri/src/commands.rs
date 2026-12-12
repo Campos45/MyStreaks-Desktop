@@ -131,6 +131,10 @@ pub struct CreateTaskInput {
     pub tag: Option<String>,
     pub notes: Option<String>,
     pub due_date: Option<i64>,
+    #[serde(default)]
+    pub end_date: Option<i64>,
+    #[serde(default)]
+    pub reminder_minutes_before: Option<i32>,
     pub subtasks: Vec<String>,
 }
 
@@ -467,8 +471,15 @@ pub fn lock_vault(state: State<'_, AppState>) -> Result<(), String> {
     let mut db_guard = state.db.lock().map_err(|e| e.to_string())?;
     *db_guard = None;
     let mut dek_guard = state.dek.lock().map_err(|e| e.to_string())?;
-    *dek_guard = None;
-    crypto::clear_dek_from_keyring();
+    if let Some(mut d) = dek_guard.take() {
+        crypto::zeroize_slice(&mut d);
+    }
+    let auto_unlock = crypto::read_vault_config(&vault_config_path(&state.app_dir))
+        .map(|c| c.auto_unlock_enabled)
+        .unwrap_or(false);
+    if !auto_unlock {
+        crypto::clear_dek_from_keyring();
+    }
     Ok(())
 }
 
@@ -682,7 +693,16 @@ pub fn upsert_tag(app: AppHandle, state: State<'_, AppState>, input: UpsertTagIn
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| crypto::deterministic_sync_id("tag", &format!("{tag_type}:{name}")));
 
-    conn.execute(
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    let prev_name: Option<String> = tx
+        .query_row(
+            "SELECT name FROM tags WHERE sync_id = ?1",
+            params![sync_id],
+            |r| r.get(0),
+        )
+        .ok();
+
+    tx.execute(
         "INSERT INTO tags (sync_id, name, color, type, updated_at, deleted_at, is_dirty)
          VALUES (?1, ?2, ?3, ?4, ?5, NULL, 1)
          ON CONFLICT(sync_id) DO UPDATE SET
@@ -695,6 +715,22 @@ pub fn upsert_tag(app: AppHandle, state: State<'_, AppState>, input: UpsertTagIn
         params![sync_id, name, color, tag_type, now],
     )
     .map_err(|e| e.to_string())?;
+
+    if let Some(old_name) = prev_name {
+        if !old_name.eq_ignore_ascii_case(name) || old_name != name {
+            for table in ["streaks", "tasks", "lists"] {
+                tx.execute(
+                    &format!(
+                        "UPDATE {table} SET tag = ?1, updated_at = ?2, is_dirty = 1
+                         WHERE deleted_at IS NULL AND tag IS NOT NULL AND LOWER(tag) = LOWER(?3)"
+                    ),
+                    params![name, now, old_name],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+    }
+    tx.commit().map_err(|e| e.to_string())?;
 
     drop(db_guard);
     sync_client::schedule_debounced_sync(app);
@@ -829,7 +865,7 @@ pub fn update_streak(app: AppHandle, state: State<'_, AppState>, input: UpdateSt
     Ok(())
 }
 
-fn compute_history_json(completed_dates: &[i64], streak_type: &str) -> String {
+pub(crate) fn compute_history_json(completed_dates: &[i64], streak_type: &str) -> String {
     if completed_dates.is_empty() {
         return "[]".into();
     }
@@ -891,6 +927,9 @@ pub fn toggle_streak_date(
 ) -> Result<(), String> {
     let target_date = NaiveDate::parse_from_str(date_iso.trim(), "%Y-%m-%d")
         .map_err(|_| "Data inválida (esperado YYYY-MM-DD).".to_string())?;
+    if target_date > Local::now().date_naive() {
+        return Err("Não é possível marcar datas futuras numa streak.".to_string());
+    }
     let db_guard = state.db.lock().map_err(|e| e.to_string())?;
     let conn = db_guard.as_ref().ok_or("Cofre bloqueado.")?;
 
@@ -1032,26 +1071,37 @@ pub fn get_tasks(state: State<'_, AppState>, include_archived: bool) -> Result<V
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())?;
 
-    let mut sub_stmt = conn
-        .prepare(
-            "SELECT sync_id, name, is_completed FROM subtasks
-             WHERE task_sync_id = ?1 AND deleted_at IS NULL ORDER BY order_index ASC",
-        )
-        .map_err(|e| e.to_string())?;
+    let mut sub_map: std::collections::HashMap<String, Vec<SubTaskDto>> =
+        std::collections::HashMap::new();
+    {
+        let mut sub_stmt = conn
+            .prepare(
+                "SELECT task_sync_id, sync_id, name, is_completed FROM subtasks
+                 WHERE deleted_at IS NULL ORDER BY order_index ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let sub_rows = sub_stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    SubTaskDto {
+                        sync_id: row.get(1)?,
+                        name: row.get(2)?,
+                        is_completed: row.get::<_, i32>(3)? != 0,
+                    },
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        for row in sub_rows {
+            let (task_sid, sub) = row.map_err(|e| e.to_string())?;
+            sub_map.entry(task_sid).or_default().push(sub);
+        }
+    }
 
     for task in &mut tasks {
-        let subs = sub_stmt
-            .query_map(params![task.sync_id], |row| {
-                Ok(SubTaskDto {
-                    sync_id: row.get(0)?,
-                    name: row.get(1)?,
-                    is_completed: row.get::<_, i32>(2)? != 0,
-                })
-            })
-            .map_err(|e| e.to_string())?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())?;
-        task.subtasks = subs;
+        if let Some(subs) = sub_map.remove(&task.sync_id) {
+            task.subtasks = subs;
+        }
     }
 
     Ok(tasks)
@@ -1070,8 +1120,8 @@ pub fn create_task(app: AppHandle, state: State<'_, AppState>, input: CreateTask
 
     let tx = conn.transaction().map_err(|e| e.to_string())?;
     tx.execute(
-        "INSERT INTO tasks (sync_id, name, priority, tag, notes, due_date, updated_at, is_dirty)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1)",
+        "INSERT INTO tasks (sync_id, name, priority, tag, notes, due_date, end_date, reminder_minutes_before, updated_at, is_dirty)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1)",
         params![
             task_sync_id,
             name,
@@ -1079,6 +1129,8 @@ pub fn create_task(app: AppHandle, state: State<'_, AppState>, input: CreateTask
             input.tag.filter(|t| !t.trim().is_empty()),
             input.notes.filter(|n| !n.trim().is_empty()),
             input.due_date,
+            input.end_date,
+            input.reminder_minutes_before,
             now
         ],
     )
@@ -1282,6 +1334,7 @@ pub fn restore_deleted(
         "task" => "tasks",
         "list" => "lists",
         "tag" => "tags",
+        "diary" => "diary_entries",
         _ => return Err("Tipo de entidade não suportado para restauro.".into()),
     };
     let db_guard = state.db.lock().map_err(|e| e.to_string())?;
@@ -1298,14 +1351,57 @@ pub fn restore_deleted(
 }
 
 #[tauri::command]
+pub fn permanently_delete_item(
+    state: State<'_, AppState>,
+    entity_type: String,
+    sync_id: String,
+) -> Result<(), String> {
+    let table = match entity_type.as_str() {
+        "streak" => "streaks",
+        "task" => "tasks",
+        "list" => "lists",
+        "tag" => "tags",
+        "diary" => "diary_entries",
+        _ => return Err("Tipo de entidade inválido.".into()),
+    };
+    let db_guard = state.db.lock().map_err(|e| e.to_string())?;
+    let conn = db_guard.as_ref().ok_or("Cofre bloqueado.")?;
+    conn.execute(
+        &format!("DELETE FROM {table} WHERE sync_id = ?1 AND deleted_at IS NOT NULL"),
+        params![sync_id],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn empty_trash(state: State<'_, AppState>) -> Result<usize, String> {
+    let db_guard = state.db.lock().map_err(|e| e.to_string())?;
+    let conn = db_guard.as_ref().ok_or("Cofre bloqueado.")?;
+    let mut removed = 0usize;
+    for table in ["streaks", "tasks", "lists", "tags", "diary_entries"] {
+        removed += conn
+            .execute(&format!("DELETE FROM {table} WHERE deleted_at IS NOT NULL"), [])
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(removed)
+}
+
+#[tauri::command]
 pub fn get_trash_items(state: State<'_, AppState>) -> Result<Vec<TrashItemDto>, String> {
     let db_guard = state.db.lock().map_err(|e| e.to_string())?;
     let conn = db_guard.as_ref().ok_or("Cofre bloqueado.")?;
     let mut items = Vec::new();
-    for (etype, table) in [("streak", "streaks"), ("task", "tasks"), ("list", "lists")] {
+    for (etype, table, label_col) in [
+        ("streak", "streaks", "name"),
+        ("task", "tasks", "name"),
+        ("list", "lists", "name"),
+        ("tag", "tags", "name"),
+        ("diary", "diary_entries", "date_iso"),
+    ] {
         let mut stmt = conn
             .prepare(&format!(
-                "SELECT sync_id, name, deleted_at FROM {table} WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC LIMIT 50"
+                "SELECT sync_id, {label_col}, deleted_at FROM {table} WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC LIMIT 50"
             ))
             .map_err(|e| e.to_string())?;
         let rows = stmt
@@ -1345,7 +1441,7 @@ pub fn get_tasks_in_range(
         )
         .map_err(|e| e.to_string())?;
 
-    let tasks = stmt
+    let mut tasks = stmt
         .query_map(params![start_ms, end_ms], |row| {
             Ok(TaskDto {
                 sync_id: row.get(0)?,
@@ -1367,6 +1463,42 @@ pub fn get_tasks_in_range(
         .map_err(|e| e.to_string())?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())?;
+
+    if !tasks.is_empty() {
+        let mut sub_map: std::collections::HashMap<String, Vec<SubTaskDto>> =
+            std::collections::HashMap::new();
+        let mut sub_stmt = conn
+            .prepare(
+                "SELECT s.task_sync_id, s.sync_id, s.name, s.is_completed
+                 FROM subtasks s
+                 INNER JOIN tasks t ON t.sync_id = s.task_sync_id
+                 WHERE t.deleted_at IS NULL AND t.is_archived = 0 AND t.due_date IS NOT NULL
+                   AND t.due_date >= ?1 AND t.due_date <= ?2 AND s.deleted_at IS NULL
+                 ORDER BY s.order_index ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let sub_rows = sub_stmt
+            .query_map(params![start_ms, end_ms], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    SubTaskDto {
+                        sync_id: row.get(1)?,
+                        name: row.get(2)?,
+                        is_completed: row.get::<_, i32>(3)? != 0,
+                    },
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        for row in sub_rows {
+            let (task_sid, sub) = row.map_err(|e| e.to_string())?;
+            sub_map.entry(task_sid).or_default().push(sub);
+        }
+        for task in &mut tasks {
+            if let Some(subs) = sub_map.remove(&task.sync_id) {
+                task.subtasks = subs;
+            }
+        }
+    }
 
     Ok(tasks)
 }
@@ -1506,7 +1638,8 @@ pub fn get_diary_month_dates(
     let mut stmt = conn
         .prepare(
             "SELECT date_iso FROM diary_entries
-             WHERE deleted_at IS NULL AND date_iso LIKE ?1 AND TRIM(content) != ''",
+             WHERE deleted_at IS NULL AND date_iso LIKE ?1
+               AND (TRIM(content) != '' OR (mood IS NOT NULL AND TRIM(mood) != ''))",
         )
         .map_err(|e| e.to_string())?;
 
@@ -1880,6 +2013,9 @@ pub fn complete_bootstrap_new_vault(
         *dek_guard = Some(dek);
         let mut p_guard = state.pending_auth.lock().map_err(|e| e.to_string())?;
         *p_guard = None;
+        if let Ok(mut paused) = state.pause_auto_sync.lock() {
+            *paused = false;
+        }
     }
     let _ = mark_welcome_done(&state.app_dir);
     Ok(SetupResponse { recovery_key })
@@ -1896,22 +2032,8 @@ pub fn complete_bootstrap_remote_bundle(
     let cfg_path = vault_config_path(&state.app_dir);
     let db_path = db_file_path(&state.app_dir);
     let replace = replace_existing.unwrap_or(false);
-    if cfg_path.exists() {
-        if !replace {
-            return Err("Já existe um cofre inicializado neste dispositivo.".into());
-        }
-        {
-            let mut db_guard = state.db.lock().map_err(|e| e.to_string())?;
-            *db_guard = None;
-            let mut dek_guard = state.dek.lock().map_err(|e| e.to_string())?;
-            *dek_guard = None;
-        }
-        crypto::clear_dek_from_keyring();
-        let ts = chrono::Utc::now().timestamp_millis();
-        let _ = std::fs::rename(&cfg_path, state.app_dir.join(format!("vault.json.bak_{ts}")));
-        if db_path.exists() {
-            let _ = std::fs::rename(&db_path, state.app_dir.join(format!("mystreaks.db.bak_{ts}")));
-        }
+    if cfg_path.exists() && !replace {
+        return Err("Já existe um cofre inicializado neste dispositivo.".into());
     }
     let pending = {
         let guard = state.pending_auth.lock().map_err(|e| e.to_string())?;
@@ -1922,13 +2044,41 @@ pub fn complete_bootstrap_remote_bundle(
         .clone()
         .ok_or("Nenhum cofre remoto associado a esta sessão.")?;
 
-    let dek = crypto::restore_vault_from_bundle(
-        &cfg_path,
+    // Validate secret against remote bundle into a temp path BEFORE moving existing vault to .bak
+    let tmp_cfg = state.app_dir.join(format!("vault_tmp_{}.json", Uuid::new_v4()));
+    let dek = match crypto::restore_vault_from_bundle(
+        &tmp_cfg,
         bundle,
         &secret,
         use_recovery_key,
         new_password.as_deref(),
-    )?;
+    ) {
+        Ok(d) => d,
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp_cfg);
+            return Err(e);
+        }
+    };
+
+    if cfg_path.exists() {
+        {
+            let mut db_guard = state.db.lock().map_err(|e| e.to_string())?;
+            *db_guard = None;
+            let mut dek_guard = state.dek.lock().map_err(|e| e.to_string())?;
+            if let Some(mut old) = dek_guard.take() {
+                crypto::zeroize_slice(&mut old);
+            }
+        }
+        crypto::clear_dek_from_keyring();
+        let ts = chrono::Utc::now().timestamp_millis();
+        let _ = std::fs::rename(&cfg_path, state.app_dir.join(format!("vault.json.bak_{ts}")));
+        if db_path.exists() {
+            let _ = std::fs::rename(&db_path, state.app_dir.join(format!("mystreaks.db.bak_{ts}")));
+        }
+    }
+    std::fs::rename(&tmp_cfg, &cfg_path)
+        .map_err(|e| format!("Falha ao ativar novo cofre: {e}"))?;
+
     let conn = db::open_encrypted_db(&db_file_path(&state.app_dir), &dek)?;
     sync_client::save_restored_session(
         &conn,
@@ -1949,6 +2099,9 @@ pub fn complete_bootstrap_remote_bundle(
         *dek_guard = Some(dek);
         let mut p_guard = state.pending_auth.lock().map_err(|e| e.to_string())?;
         *p_guard = None;
+        if let Ok(mut paused) = state.pause_auto_sync.lock() {
+            *paused = false;
+        }
     }
     let _ = mark_welcome_done(&state.app_dir);
     Ok(())
@@ -1989,6 +2142,9 @@ pub fn complete_bootstrap_existing_vault(
     sync_client::ensure_or_upload_key_bundle(conn, &cfg_path)?;
     if let Ok(mut p_guard) = state.pending_auth.lock() {
         *p_guard = None;
+    }
+    if let Ok(mut paused) = state.pause_auto_sync.lock() {
+        *paused = false;
     }
     let _ = mark_welcome_done(&state.app_dir);
     Ok(sync_client::get_sync_config(conn))
@@ -2052,6 +2208,20 @@ pub fn adopt_server_key_bundle(
         *dek_guard = Some(new_dek);
     }
     sync_client::sync_now_state(&app, &state)
+}
+
+#[tauri::command]
+pub fn delete_server_account(state: State<'_, AppState>) -> Result<(), String> {
+    {
+        let db_guard = state.db.lock().map_err(|e| e.to_string())?;
+        let conn = db_guard.as_ref().ok_or("Cofre bloqueado.")?;
+        sync_client::delete_server_account(conn)?;
+    }
+    if let Ok(mut paused) = state.pause_auto_sync.lock() {
+        *paused = false;
+    }
+    let _ = clear_welcome_done(&state.app_dir);
+    Ok(())
 }
 
 #[tauri::command]
@@ -2299,8 +2469,15 @@ pub fn get_medals(state: State<'_, AppState>) -> Result<Vec<MedalDto>, String> {
         let mut stmt = conn
             .prepare(
                 "SELECT t.sync_id, t.name, t.is_completed, t.completion_date,
-                        (SELECT COUNT(*) FROM subtasks s WHERE s.task_sync_id = t.sync_id AND s.deleted_at IS NULL)
-                 FROM tasks t WHERE t.deleted_at IS NULL
+                        COALESCE(sc.cnt, 0)
+                 FROM tasks t
+                 LEFT JOIN (
+                     SELECT task_sync_id, COUNT(*) AS cnt
+                     FROM subtasks
+                     WHERE deleted_at IS NULL
+                     GROUP BY task_sync_id
+                 ) sc ON sc.task_sync_id = t.sync_id
+                 WHERE t.deleted_at IS NULL
                  ORDER BY t.completion_date ASC, t.id ASC",
             )
             .map_err(|e| e.to_string())?;
@@ -2331,7 +2508,7 @@ pub fn get_medals(state: State<'_, AppState>) -> Result<Vec<MedalDto>, String> {
                         if hr < 8 && madrugador_name.is_none() {
                             madrugador_name = Some(name.clone());
                         }
-                        if hr == 23 && coruja_name.is_none() {
+                        if (hr >= 22 || hr < 5) && coruja_name.is_none() {
                             coruja_name = Some(name.clone());
                         }
                         if (wd == Weekday::Sat || wd == Weekday::Sun) && fds_name.is_none() {
@@ -2352,10 +2529,10 @@ pub fn get_medals(state: State<'_, AppState>) -> Result<Vec<MedalDto>, String> {
         .unwrap_or(0);
 
     Ok(vec![
-        MedalDto { title: "A Faísca".into(), description: "3 dias seguidos".into(), icon: "🔥".into(), unlocked: max_streak_ever >= 3, detail: best_streak_name.clone() },
-        MedalDto { title: "A Fogueira".into(), description: "7 dias seguidos".into(), icon: "⛺".into(), unlocked: max_streak_ever >= 7, detail: best_streak_name.clone() },
-        MedalDto { title: "O Vulcão".into(), description: "30 dias seguidos".into(), icon: "🌋".into(), unlocked: max_streak_ever >= 30, detail: best_streak_name.clone() },
-        MedalDto { title: "Lenda Viva".into(), description: "100 dias seguidos".into(), icon: "👑".into(), unlocked: max_streak_ever >= 100, detail: best_streak_name },
+        MedalDto { title: "A Faísca".into(), description: "3 períodos seguidos".into(), icon: "🔥".into(), unlocked: max_streak_ever >= 3, detail: best_streak_name.clone() },
+        MedalDto { title: "A Fogueira".into(), description: "7 períodos seguidos".into(), icon: "⛺".into(), unlocked: max_streak_ever >= 7, detail: best_streak_name.clone() },
+        MedalDto { title: "O Vulcão".into(), description: "30 períodos seguidos".into(), icon: "🌋".into(), unlocked: max_streak_ever >= 30, detail: best_streak_name.clone() },
+        MedalDto { title: "Lenda Viva".into(), description: "100 períodos seguidos".into(), icon: "👑".into(), unlocked: max_streak_ever >= 100, detail: best_streak_name },
         MedalDto { title: "Primeiro Passo".into(), description: "1ª tarefa concluída".into(), icon: "🌱".into(), unlocked: completed_count >= 1, detail: first_task_name },
         MedalDto { title: "A Máquina".into(), description: "50 tarefas concluídas".into(), icon: "⚙️".into(), unlocked: completed_count >= 50, detail: None },
         MedalDto { title: "Perfeccionista".into(), description: "Tarefa com 5+ passos".into(), icon: "🧩".into(), unlocked: complex_task_name.is_some(), detail: complex_task_name },

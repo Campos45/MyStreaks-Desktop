@@ -15,6 +15,8 @@ import {
 } from "lucide-react";
 import { DATE_LOCALES, TRANSLATIONS, type LangCode } from "../i18n";
 import type { StreakDto, TagDto } from "../types";
+import { getTagColor } from "../utils/tags";
+import { useUndoToast } from "../hooks/useUndoToast";
 
 const TYPE_LABELS: Record<string, string> = {
   D: "Diária",
@@ -42,14 +44,17 @@ function toDayKey(ms: number): string {
 export default function StreaksView({
   tags,
   lang,
+  syncVersion = 0,
 }: {
   tags: TagDto[];
   lang: LangCode;
+  syncVersion?: number;
 }) {
   const t = TRANSLATIONS[lang];
   const [streaks, setStreaks] = useState<StreakDto[]>([]);
   const [filterType, setFilterType] = useState<"ALL" | "D" | "S" | "M">("ALL");
   const [showArchived, setShowArchived] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const [showModal, setShowModal] = useState(false);
   const [editingSyncId, setEditingSyncId] = useState<string | null>(null);
@@ -65,24 +70,25 @@ export default function StreaksView({
     return new Date(now.getFullYear(), now.getMonth(), 1);
   });
 
-  const [undoItem, setUndoItem] = useState<{ syncId: string; label: string } | null>(
-    null
-  );
+  const { undoItem, showUndo, clearUndo } = useUndoToast();
 
   const loadStreaks = async () => {
-    const data = await invoke<StreakDto[]>("get_streaks", {
-      includeArchived: showArchived,
-    });
-    setStreaks(data);
-    if (calendarStreak) {
-      const updated = data.find((x) => x.sync_id === calendarStreak.sync_id) || null;
-      setCalendarStreak(updated);
+    try {
+      const data = await invoke<StreakDto[]>("get_streaks", {
+        includeArchived: showArchived,
+      });
+      setStreaks(data);
+      setCalendarStreak((cur) =>
+        cur ? data.find((x) => x.sync_id === cur.sync_id) || null : null
+      );
+    } catch (err) {
+      setErrorMsg(String(err));
     }
   };
 
   useEffect(() => {
     loadStreaks();
-  }, [showArchived]);
+  }, [showArchived, syncVersion]);
 
   const openCreateModal = () => {
     setEditingSyncId(null);
@@ -158,57 +164,71 @@ export default function StreaksView({
   };
 
   const handleToggle = async (syncId: string) => {
-    await invoke("toggle_streak_today", { syncId });
-    await loadStreaks();
+    const prev = streaks;
+    setStreaks((list) =>
+      list.map((s) =>
+        s.sync_id === syncId
+          ? {
+              ...s,
+              is_completed: !s.is_completed,
+              count: s.is_completed ? Math.max(0, s.count - 1) : s.count + 1,
+            }
+          : s
+      )
+    );
+    try {
+      await invoke("toggle_streak_today", { syncId });
+      await loadStreaks();
+    } catch (err) {
+      setStreaks(prev);
+      setErrorMsg(String(err));
+    }
   };
 
   const handleTogglePastDate = async (syncId: string, cell: Date) => {
-    const midDay = new Date(
-      cell.getFullYear(),
-      cell.getMonth(),
-      cell.getDate(),
-      12,
-      0,
-      0,
-      0
-    ).getTime();
-    await invoke("toggle_streak_date", { syncId, dateMs: midDay });
-    await loadStreaks();
+    const dateIso = toDayKey(cell.getTime());
+    try {
+      await invoke("toggle_streak_date", { syncId, dateIso });
+      await loadStreaks();
+    } catch (err) {
+      setErrorMsg(String(err));
+    }
   };
 
   const handleArchive = async (s: StreakDto) => {
-    await invoke("archive_streak", {
-      syncId: s.sync_id,
-      archived: !s.is_archived,
-    });
-    await loadStreaks();
+    try {
+      await invoke("archive_streak", {
+        syncId: s.sync_id,
+        archived: !s.is_archived,
+      });
+      await loadStreaks();
+    } catch (err) {
+      setErrorMsg(String(err));
+    }
   };
 
   const handleDelete = async (s: StreakDto) => {
-    await invoke("delete_streak", { syncId: s.sync_id });
-    setUndoItem({ syncId: s.sync_id, label: s.name });
-    setTimeout(() => {
-      setUndoItem((cur) => (cur?.syncId === s.sync_id ? null : cur));
-    }, 6000);
-    await loadStreaks();
+    try {
+      await invoke("delete_streak", { syncId: s.sync_id });
+      showUndo({ syncId: s.sync_id, label: s.name });
+      await loadStreaks();
+    } catch (err) {
+      setErrorMsg(String(err));
+    }
   };
 
   const handleUndoDelete = async () => {
     if (!undoItem) return;
-    await invoke("restore_deleted", {
-      entityType: "streak",
-      syncId: undoItem.syncId,
-    });
-    setUndoItem(null);
-    await loadStreaks();
-  };
-
-  const getTagColor = (tagName: string | null) => {
-    if (!tagName) return "#64748b";
-    const found = tags.find(
-      (tg) => tg.name.toLowerCase() === tagName.toLowerCase() && tg.type === "S"
-    );
-    return found?.color || "#6366f1";
+    try {
+      await invoke("restore_deleted", {
+        entityType: "streak",
+        syncId: undoItem.syncId,
+      });
+      clearUndo();
+      await loadStreaks();
+    } catch (err) {
+      setErrorMsg(String(err));
+    }
   };
 
   const streakTags = tags.filter((tg) => tg.type === "S");
@@ -252,17 +272,26 @@ export default function StreaksView({
               onChange={(e) => setShowArchived(e.target.checked)}
               className="rounded border-slate-700 bg-slate-900"
             />
-            Mostrar arquivadas
+            {t.showArchived}
           </label>
           <button
             onClick={openCreateModal}
             className="flex items-center gap-2 rounded-xl bg-orange-600 hover:bg-orange-500 px-4 py-2 text-sm font-medium text-white transition"
           >
             <Plus className="w-4 h-4" />
-            Nova Streak
+            {t.newStreak}
           </button>
         </div>
       </div>
+
+      {errorMsg && (
+        <div className="rounded-xl bg-red-500/10 border border-red-500/30 p-3 text-xs text-red-300 flex items-center justify-between">
+          <span>{errorMsg}</span>
+          <button onClick={() => setErrorMsg(null)} className="text-red-300 hover:text-white">
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
 
       <div className="flex gap-2">
         {(["ALL", "D", "S", "M"] as const).map((tp) => (
@@ -275,7 +304,7 @@ export default function StreaksView({
                 : "bg-slate-900 text-slate-400 hover:text-white border border-slate-800"
             }`}
           >
-            {tp === "ALL" ? "Todas" : TYPE_LABELS[tp]}
+            {tp === "ALL" ? t.allLabel : TYPE_LABELS[tp]}
           </button>
         ))}
       </div>
@@ -304,7 +333,7 @@ export default function StreaksView({
                     {s.tag && (
                       <span
                         className="text-[11px] px-2 py-0.5 rounded-md text-white font-medium"
-                        style={{ backgroundColor: getTagColor(s.tag) }}
+                        style={{ backgroundColor: getTagColor(tags, s.tag, "S") }}
                       >
                         {s.tag}
                       </span>
@@ -467,32 +496,56 @@ export default function StreaksView({
 
             <div>
               <label className="block text-xs text-slate-300 mb-1.5">
-                Dias para notificação
+                {streakType === "M" ? "Dias do mês para notificação (1–31)" : "Dias para notificação"}
               </label>
               <div className="flex flex-wrap gap-1.5">
-                {WEEKDAYS.map((wd) => {
-                  const active = notifyDays.includes(wd.id);
-                  return (
-                    <button
-                      type="button"
-                      key={wd.id}
-                      onClick={() =>
-                        setNotifyDays((prev) =>
-                          prev.includes(wd.id)
-                            ? prev.filter((x) => x !== wd.id)
-                            : [...prev, wd.id]
-                        )
-                      }
-                      className={`px-2.5 py-1 rounded-lg text-xs font-medium transition ${
-                        active
-                          ? "bg-indigo-600 text-white"
-                          : "bg-slate-950 border border-slate-800 text-slate-400"
-                      }`}
-                    >
-                      {wd.label}
-                    </button>
-                  );
-                })}
+                {streakType === "M"
+                  ? Array.from({ length: 31 }, (_, i) => i + 1).map((dayNum) => {
+                      const active = notifyDays.includes(dayNum);
+                      return (
+                        <button
+                          type="button"
+                          key={dayNum}
+                          onClick={() =>
+                            setNotifyDays((prev) =>
+                              prev.includes(dayNum)
+                                ? prev.filter((x) => x !== dayNum)
+                                : [...prev, dayNum]
+                            )
+                          }
+                          className={`w-8 py-1 rounded-lg text-xs font-medium transition ${
+                            active
+                              ? "bg-indigo-600 text-white"
+                              : "bg-slate-950 border border-slate-800 text-slate-400"
+                          }`}
+                        >
+                          {dayNum}
+                        </button>
+                      );
+                    })
+                  : WEEKDAYS.map((wd) => {
+                      const active = notifyDays.includes(wd.id);
+                      return (
+                        <button
+                          type="button"
+                          key={wd.id}
+                          onClick={() =>
+                            setNotifyDays((prev) =>
+                              prev.includes(wd.id)
+                                ? prev.filter((x) => x !== wd.id)
+                                : [...prev, wd.id]
+                            )
+                          }
+                          className={`px-2.5 py-1 rounded-lg text-xs font-medium transition ${
+                            active
+                              ? "bg-indigo-600 text-white"
+                              : "bg-slate-950 border border-slate-800 text-slate-400"
+                          }`}
+                        >
+                          {t.weekdayShort[wd.id - 1] ?? wd.label}
+                        </button>
+                      );
+                    })}
               </div>
             </div>
 
@@ -563,7 +616,7 @@ export default function StreaksView({
             </div>
 
             <div className="grid grid-cols-7 gap-1 text-center text-[11px] text-slate-500 font-medium">
-              {["S", "T", "Q", "Q", "S", "S", "D"].map((d, i) => (
+              {t.weekdayInitials.map((d, i) => (
                 <div key={i}>{d}</div>
               ))}
             </div>
@@ -572,13 +625,18 @@ export default function StreaksView({
               {calCells.map((cell, idx) => {
                 if (!cell) return <div key={idx} />;
                 const key = toDayKey(cell.getTime());
+                const todayKey = toDayKey(Date.now());
+                const isFuture = key > todayKey;
                 const done = calendarCompletedKeys.has(key);
                 return (
                   <button
                     key={key}
+                    disabled={isFuture}
                     onClick={() => handleTogglePastDate(calendarStreak.sync_id, cell)}
                     className={`h-9 rounded-xl text-xs font-medium transition ${
-                      done
+                      isFuture
+                        ? "bg-slate-950/40 text-slate-600 border border-slate-800/40 cursor-not-allowed opacity-50"
+                        : done
                         ? "bg-emerald-600 text-white"
                         : "bg-slate-950 text-slate-300 hover:bg-slate-800 border border-slate-800"
                     }`}

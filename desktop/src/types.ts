@@ -109,6 +109,7 @@ export interface DeviceDto {
   deviceName: string;
   createdAt: number;
   expiresAt: number;
+  isCurrent?: boolean;
 }
 
 export interface TrashItemDto {

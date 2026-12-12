@@ -3,9 +3,12 @@ import rateLimit from "@fastify/rate-limit";
 import Fastify, { type FastifyRequest } from "fastify";
 import {
   type AuthPayload,
+  changeLocalPassword,
   cleanupExpiredTokens,
+  deleteUserAccount,
   exchangeGoogleCodeAndIssueTokens,
   getPublicAuthConfig,
+  HttpError,
   listUserDevices,
   loginLocalUser,
   registerLocalUser,
@@ -16,13 +19,20 @@ import {
   verifyGoogleAndIssueTokens,
 } from "./auth.js";
 import {
+  BackupError,
+  deleteUserBackups,
   getBackupSlotContent,
   getUserBackupStatus,
   runBackupForAllUsers,
   runBackupForUser,
 } from "./backup.js";
 import { initDatabase, pool } from "./db.js";
-import { notifyUserSyncUpdated, subscribeUserSyncEvents } from "./events.js";
+import {
+  closeAllSyncEvents,
+  closeUserSyncEvents,
+  notifyUserSyncUpdated,
+  subscribeUserSyncEvents,
+} from "./events.js";
 import {
   cleanupOldTombstones,
   getSyncSummary,
@@ -35,6 +45,7 @@ type AuthedRequest = FastifyRequest & { user: AuthPayload };
 
 const app = Fastify({
   logger: true,
+  trustProxy: true,
   bodyLimit: 10 * 1024 * 1024, // 10 MB max per sync batch
 });
 
@@ -48,9 +59,20 @@ await app.register(cors, {
 });
 await app.register(rateLimit, { max: 120, timeWindow: "1 minute" });
 
-app.get("/health", async () => ({ status: "ok", e2ee: true }));
+app.get("/health", async (_request, reply) => {
+  try {
+    await pool.query("SELECT 1");
+    return { status: "ok", db: "ok", e2ee: true };
+  } catch {
+    return reply.code(503).send({ status: "degraded", db: "unreachable", e2ee: true });
+  }
+});
 
 app.get("/auth/config", async () => getPublicAuthConfig());
+
+const authRateLimit = {
+  rateLimit: { max: 12, timeWindow: "1 minute" },
+};
 
 app.post<{
   Body: {
@@ -60,7 +82,7 @@ app.post<{
     clientId?: string;
     deviceName?: string;
   };
-}>("/auth/google-code", async (request, reply) => {
+}>("/auth/google-code", { config: authRateLimit }, async (request, reply) => {
   const { code, codeVerifier, redirectUri, clientId, deviceName } = request.body || {};
   if (!code || !codeVerifier || !redirectUri) {
     return reply.code(400).send({ error: "code, codeVerifier e redirectUri obrigatórios." });
@@ -80,6 +102,7 @@ app.post<{
 
 app.post<{ Body: { username: string; password: string; deviceName?: string } }>(
   "/auth/register",
+  { config: authRateLimit },
   async (request, reply) => {
     const { username, password, deviceName } = request.body || {};
     if (!username || !password) {
@@ -88,13 +111,15 @@ app.post<{ Body: { username: string; password: string; deviceName?: string } }>(
     try {
       return await registerLocalUser(username, password, deviceName || "Desktop");
     } catch (err) {
-      return reply.code(400).send({ error: (err as Error).message });
+      const code = err instanceof HttpError ? err.statusCode : 400;
+      return reply.code(code).send({ error: (err as Error).message });
     }
   }
 );
 
 app.post<{ Body: { username: string; password: string; deviceName?: string } }>(
   "/auth/login",
+  { config: authRateLimit },
   async (request, reply) => {
     const { username, password, deviceName } = request.body || {};
     if (!username || !password) {
@@ -103,13 +128,42 @@ app.post<{ Body: { username: string; password: string; deviceName?: string } }>(
     try {
       return await loginLocalUser(username, password, deviceName || "Desktop");
     } catch (err) {
-      return reply.code(401).send({ error: (err as Error).message });
+      const code = err instanceof HttpError ? err.statusCode : 401;
+      return reply.code(code).send({ error: (err as Error).message });
     }
   }
 );
 
+app.post<{ Body: { currentPassword: string; newPassword: string } }>(
+  "/auth/local/password",
+  { preHandler: requireAuth, config: authRateLimit },
+  async (request, reply) => {
+    const user = (request as AuthedRequest).user;
+    const { currentPassword, newPassword } = request.body || {};
+    if (!currentPassword || !newPassword) {
+      return reply.code(400).send({ error: "currentPassword e newPassword obrigatórios." });
+    }
+    try {
+      await changeLocalPassword(user.sub, currentPassword, newPassword);
+      return { ok: true };
+    } catch (err) {
+      const code = err instanceof HttpError ? err.statusCode : 400;
+      return reply.code(code).send({ error: (err as Error).message });
+    }
+  }
+);
+
+app.delete("/auth/account", { preHandler: requireAuth, config: authRateLimit }, async (request) => {
+  const user = (request as AuthedRequest).user;
+  closeUserSyncEvents(user.sub);
+  await deleteUserBackups(user.sub).catch(() => {});
+  await deleteUserAccount(user.sub);
+  return { ok: true };
+});
+
 app.post<{ Body: { idToken: string; deviceName?: string } }>(
   "/auth/google",
+  { config: authRateLimit },
   async (request, reply) => {
     const { idToken, deviceName } = request.body || {};
     if (!idToken) {
@@ -125,6 +179,7 @@ app.post<{ Body: { idToken: string; deviceName?: string } }>(
 
 app.post<{ Body: { refreshToken: string } }>(
   "/auth/refresh",
+  { config: authRateLimit },
   async (request, reply) => {
     const { refreshToken } = request.body || {};
     if (!refreshToken) {
@@ -152,7 +207,7 @@ app.post<{ Body: { refreshToken?: string } }>(
 
 app.get("/auth/devices", { preHandler: requireAuth }, async (request) => {
   const user = (request as AuthedRequest).user;
-  const devices = await listUserDevices(user.sub);
+  const devices = await listUserDevices(user.sub, user.deviceName);
   return { devices };
 });
 
@@ -165,6 +220,7 @@ app.delete<{ Params: { id: string } }>(
     if (!removed) {
       return reply.code(404).send({ error: "Dispositivo não encontrado." });
     }
+    closeUserSyncEvents(user.sub);
     return { ok: true };
   }
 );
@@ -196,8 +252,10 @@ app.post<{
 
 app.get("/sync/events", { preHandler: requireAuth }, async (request, reply) => {
   const user = (request as AuthedRequest).user;
+  const reqOrigin = typeof request.headers.origin === "string" ? request.headers.origin : undefined;
+  const corsOrigin = reqOrigin && allowedCorsOrigins.includes(reqOrigin) ? reqOrigin : undefined;
   reply.hijack();
-  const cleanup = subscribeUserSyncEvents(user.sub, reply.raw);
+  const cleanup = subscribeUserSyncEvents(user.sub, reply.raw, corsOrigin);
   request.raw.on("close", cleanup);
 });
 
@@ -241,7 +299,8 @@ app.get<{ Params: { slot: string } }>(
     try {
       return await getBackupSlotContent(user.sub, slotNum);
     } catch (err) {
-      return reply.code(404).send({ error: (err as Error).message });
+      const code = err instanceof BackupError ? err.statusCode : 500;
+      return reply.code(code).send({ error: (err as Error).message });
     }
   }
 );
@@ -264,23 +323,34 @@ app.put<{ Body: Record<string, unknown>; Querystring: { overwrite?: string } }>(
   { preHandler: requireAuth },
   async (request, reply) => {
     const user = (request as AuthedRequest).user;
-    if (!request.body || typeof request.body !== "object") {
-      return reply.code(400).send({ error: "Key-bundle inválido." });
+    const body = request.body;
+    if (
+      !body ||
+      typeof body !== "object" ||
+      typeof body.salt_b64 !== "string" ||
+      typeof body.wrapped_dek_pw_b64 !== "string" ||
+      typeof body.recovery_salt_b64 !== "string" ||
+      typeof body.wrapped_dek_recovery_b64 !== "string"
+    ) {
+      return reply.code(400).send({ error: "Key-bundle inválido (campos criptográficos em falta)." });
     }
     const overwrite = request.query?.overwrite !== "false";
     const now = Date.now();
+    const serialized = JSON.stringify(body);
     if (!overwrite) {
-      const res = await pool.query<{ key_bundle_json: string | null }>(
-        "SELECT key_bundle_json FROM users WHERE id = $1",
-        [user.sub]
+      // Atomic conditional update prevents TOCTOU race between concurrent setupNewVault calls
+      const res = await pool.query(
+        "UPDATE users SET key_bundle_json = $1, key_bundle_updated_at = $2 WHERE id = $3 AND key_bundle_json IS NULL",
+        [serialized, now, user.sub]
       );
-      if (res.rows[0]?.key_bundle_json) {
+      if ((res.rowCount ?? 0) === 0) {
         return reply.code(409).send({ error: "Já existe um key-bundle no servidor." });
       }
+      return { ok: true, updatedAt: now };
     }
     await pool.query(
       "UPDATE users SET key_bundle_json = $1, key_bundle_updated_at = $2 WHERE id = $3",
-      [JSON.stringify(request.body), now, user.sub]
+      [serialized, now, user.sub]
     );
     return { ok: true, updatedAt: now };
   }
@@ -291,7 +361,12 @@ async function start() {
     throw new Error("JWT_SECRET é obrigatório.");
   }
   if (!process.env.GOOGLE_CLIENT_ID) {
-    throw new Error("GOOGLE_CLIENT_ID é obrigatório.");
+    if (process.env.ALLOW_LOCAL_REGISTRATION === "false") {
+      throw new Error("GOOGLE_CLIENT_ID é obrigatório quando o registo local está desativado.");
+    }
+    console.warn(
+      "[auth] AVISO: GOOGLE_CLIENT_ID não definido — servidor a correr em modo apenas contas locais."
+    );
   }
   if (!process.env.GOOGLE_CLIENT_SECRET) {
     console.warn(
@@ -301,13 +376,28 @@ async function start() {
 
   await initDatabase();
 
-  const hours = Number(process.env.BACKUP_INTERVAL_HOURS || 6);
-  const intervalMs = Math.max(1, hours) * 60 * 60 * 1000;
-  setInterval(() => {
+  const rawHours = Number(process.env.BACKUP_INTERVAL_HOURS || 6);
+  const hours = Number.isFinite(rawHours) ? Math.max(1, rawHours) : 6;
+  const intervalMs = hours * 60 * 60 * 1000;
+  const maintenanceTimer = setInterval(() => {
     runBackupForAllUsers().catch((err) => console.error("[backup] scheduler error:", err));
     cleanupExpiredTokens().catch((err) => console.error("[auth] token cleanup error:", err));
     cleanupOldTombstones(90).catch((err) => console.error("[sync] tombstone cleanup error:", err));
   }, intervalMs);
+  maintenanceTimer.unref();
+
+  let shuttingDown = false;
+  const shutdown = async () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    clearInterval(maintenanceTimer);
+    closeAllSyncEvents();
+    await app.close().catch(() => {});
+    await pool.end().catch(() => {});
+    process.exit(0);
+  };
+  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", shutdown);
 
   const port = Number(process.env.PORT || 8443);
   await app.listen({ port, host: "0.0.0.0" });

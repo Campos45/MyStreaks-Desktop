@@ -47,12 +47,11 @@ export default function SyncPreviewModal({
     }
   };
 
+  const [syncedConfirmed, setSyncedConfirmed] = useState(false);
+
   useEffect(() => {
     invoke("set_auto_sync_paused", { paused: true }).catch(() => {});
     loadPreview();
-    return () => {
-      invoke("set_auto_sync_paused", { paused: false }).catch(() => {});
-    };
   }, []);
 
   const hasRisk =
@@ -64,6 +63,14 @@ export default function SyncPreviewModal({
   const needsRiskCheck =
     preview !== null &&
     (preview.remote_older_count > 0 || preview.pull_delete_count >= 3);
+
+  const handleClose = () => {
+    // Only resume background auto-sync if user synced OR there is no unacknowledged rollback risk
+    if (syncedConfirmed || !needsRiskCheck) {
+      invoke("set_auto_sync_paused", { paused: false }).catch(() => {});
+    }
+    onClose();
+  };
 
   const handleSaveCheckpoint = async () => {
     setError(null);
@@ -85,6 +92,8 @@ export default function SyncPreviewModal({
       const res = await invoke<SyncResultDto>("sync_now_with_options", {
         forceOverwriteOlder,
       });
+      setSyncedConfirmed(true);
+      invoke("set_auto_sync_paused", { paused: false }).catch(() => {});
       await onSynced(res);
       onClose();
     } catch (err) {
@@ -155,7 +164,7 @@ export default function SyncPreviewModal({
             </div>
           </div>
           <button
-            onClick={onClose}
+            onClick={handleClose}
             className="text-slate-400 hover:text-white p-1"
             title="Fechar"
           >
@@ -362,7 +371,7 @@ export default function SyncPreviewModal({
           <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={onClose}
+              onClick={handleClose}
               className="px-4 py-2 rounded-xl text-xs text-slate-400 hover:text-white"
             >
               Agora não

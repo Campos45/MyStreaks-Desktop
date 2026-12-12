@@ -89,6 +89,10 @@ export default function App() {
     localStorage.setItem("mystreaks_theme", darkMode ? "dark" : "light");
   }, [darkMode]);
 
+  useEffect(() => {
+    document.documentElement.lang = lang;
+  }, [lang]);
+
   const handleChangeLang = (next: LangCode) => {
     setLang(next);
     localStorage.setItem("mystreaks_lang", next);
@@ -487,17 +491,17 @@ export default function App() {
       </aside>
 
       <main className="flex-1 p-8 overflow-y-auto">
-        {activeTab === "streaks" && <StreaksView key={`s-${syncVersion}`} tags={tags} lang={lang} />}
-        {activeTab === "tasks" && <TasksView key={`t-${syncVersion}`} tags={tags} lang={lang} />}
-        {activeTab === "week" && <WeekView key={`w-${syncVersion}`} lang={lang} />}
-        {activeTab === "diary" && <DiaryView key={`d-${syncVersion}`} lang={lang} />}
+        {activeTab === "streaks" && <StreaksView syncVersion={syncVersion} tags={tags} lang={lang} />}
+        {activeTab === "tasks" && <TasksView syncVersion={syncVersion} tags={tags} lang={lang} />}
+        {activeTab === "week" && <WeekView syncVersion={syncVersion} lang={lang} />}
+        {activeTab === "diary" && <DiaryView syncVersion={syncVersion} lang={lang} />}
         {activeTab === "lists" && (
           <Suspense
             fallback={
-              <div className="text-sm text-slate-400">A carregar editor...</div>
+              <div className="text-sm text-slate-400">...</div>
             }
           >
-            <ListsView key={`l-${syncVersion}`} tags={tags} lang={lang} />
+            <ListsView syncVersion={syncVersion} tags={tags} lang={lang} />
           </Suspense>
         )}
         {activeTab === "settings" && (

@@ -72,14 +72,21 @@ function getJwtSecret(): string {
   return secret;
 }
 
+let cachedAllowedEmailsRaw: string | undefined;
+let cachedAllowedEmailsSet = new Set<string>();
+
 function getAllowedEmails(): Set<string> {
   const raw = process.env.ALLOWED_EMAILS || "";
-  return new Set(
-    raw
-      .split(",")
-      .map((s) => s.trim().toLowerCase())
-      .filter(Boolean)
-  );
+  if (raw !== cachedAllowedEmailsRaw) {
+    cachedAllowedEmailsRaw = raw;
+    cachedAllowedEmailsSet = new Set(
+      raw
+        .split(",")
+        .map((s) => s.trim().toLowerCase())
+        .filter(Boolean)
+    );
+  }
+  return cachedAllowedEmailsSet;
 }
 
 function hashToken(token: string): string {
@@ -117,28 +124,40 @@ async function issueTokensForUser(
   return { accessToken, refreshToken, userId, email: identifier };
 }
 
+const DUMMY_SCRYPT_HASH =
+  "00000000000000000000000000000000:00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000";
+
+export class HttpError extends Error {
+  constructor(
+    public readonly statusCode: number,
+    message: string
+  ) {
+    super(message);
+  }
+}
+
 export async function registerLocalUser(
   username: string,
   password: string,
   deviceName: string
 ): Promise<{ accessToken: string; refreshToken: string; userId: string; email: string }> {
   if (process.env.ALLOW_LOCAL_REGISTRATION === "false") {
-    throw new Error("Registo local desativado pelo administrador deste servidor.");
+    throw new HttpError(403, "Registo local desativado pelo administrador deste servidor.");
   }
   const cleanUser = username.trim().toLowerCase();
   if (!/^[a-z0-9._@-]{3,48}$/.test(cleanUser)) {
-    throw new Error("Nome de utilizador inválido (3-48 caracteres: letras, números, . _ @ -).");
+    throw new HttpError(400, "Nome de utilizador inválido (3-48 caracteres: letras, números, . _ @ -).");
   }
-  if (!password || password.length < 8) {
-    throw new Error("A palavra-passe da conta deve ter pelo menos 8 caracteres.");
+  if (!password || password.length < 8 || password.length > 256) {
+    throw new HttpError(400, "A palavra-passe da conta deve ter entre 8 e 256 caracteres.");
   }
 
   const existing = await pool.query<{ id: string }>(
-    "SELECT id FROM users WHERE LOWER(username) = $1 OR LOWER(email) = $1",
+    "SELECT id FROM users WHERE LOWER(username) = $1",
     [cleanUser]
   );
   if (existing.rows.length > 0) {
-    throw new Error("Já existe uma conta registada com esse utilizador.");
+    throw new HttpError(409, "Já existe uma conta registada com esse utilizador.");
   }
 
   const userId = crypto.randomUUID();
@@ -146,8 +165,8 @@ export async function registerLocalUser(
   const now = Date.now();
   await pool.query(
     `INSERT INTO users (id, email, username, password_hash, auth_type, created_at)
-     VALUES ($1, $2, $3, $4, 'local', $5)`,
-    [userId, cleanUser, cleanUser, pwHash, now]
+     VALUES ($1, NULL, $2, $3, 'local', $4)`,
+    [userId, cleanUser, pwHash, now]
   );
 
   return issueTokensForUser(userId, cleanUser, "local", deviceName);
@@ -159,8 +178,8 @@ export async function loginLocalUser(
   deviceName: string
 ): Promise<{ accessToken: string; refreshToken: string; userId: string; email: string }> {
   const cleanUser = username.trim().toLowerCase();
-  if (!cleanUser || !password) {
-    throw new Error("Utilizador e palavra-passe obrigatórios.");
+  if (!cleanUser || !password || password.length > 256) {
+    throw new HttpError(400, "Utilizador e palavra-passe obrigatórios.");
   }
   const res = await pool.query<{
     id: string;
@@ -177,14 +196,45 @@ export async function loginLocalUser(
   );
   const row = res.rows[0];
   if (!row || !row.password_hash) {
-    throw new Error("Credenciais inválidas.");
+    // Anti-enumeration dummy scrypt
+    await verifyPassword(password, DUMMY_SCRYPT_HASH).catch(() => false);
+    throw new HttpError(401, "Credenciais inválidas.");
   }
   const ok = await verifyPassword(password, row.password_hash);
   if (!ok) {
-    throw new Error("Credenciais inválidas.");
+    throw new HttpError(401, "Credenciais inválidas.");
   }
   const identifier = row.username || row.email || cleanUser;
   return issueTokensForUser(row.id, identifier, "local", deviceName);
+}
+
+export async function changeLocalPassword(
+  userId: string,
+  currentPassword: string,
+  newPassword: string
+): Promise<void> {
+  if (!newPassword || newPassword.length < 8 || newPassword.length > 256) {
+    throw new HttpError(400, "A nova palavra-passe deve ter entre 8 e 256 caracteres.");
+  }
+  const res = await pool.query<{ password_hash: string | null; auth_type: string }>(
+    "SELECT password_hash, auth_type FROM users WHERE id = $1",
+    [userId]
+  );
+  const row = res.rows[0];
+  if (!row || row.auth_type !== "local" || !row.password_hash) {
+    throw new HttpError(400, "Esta conta não utiliza palavra-passe local.");
+  }
+  const ok = await verifyPassword(currentPassword, row.password_hash);
+  if (!ok) {
+    throw new HttpError(401, "Palavra-passe atual incorreta.");
+  }
+  const newHash = await hashPassword(newPassword);
+  await pool.query("UPDATE users SET password_hash = $1 WHERE id = $2", [newHash, userId]);
+}
+
+export async function deleteUserAccount(userId: string): Promise<boolean> {
+  const res = await pool.query("DELETE FROM users WHERE id = $1", [userId]);
+  return (res.rowCount ?? 0) > 0;
 }
 
 export async function verifyGoogleAndIssueTokens(
@@ -420,8 +470,11 @@ export async function revokeRefreshTokenByValue(
   }
 }
 
-export async function listUserDevices(userId: string): Promise<
-  Array<{ id: string; deviceName: string; createdAt: number; expiresAt: number }>
+export async function listUserDevices(
+  userId: string,
+  currentDeviceName?: string
+): Promise<
+  Array<{ id: string; deviceName: string; createdAt: number; expiresAt: number; isCurrent: boolean }>
 > {
   const now = Date.now();
   const res = await pool.query<{
@@ -436,12 +489,19 @@ export async function listUserDevices(userId: string): Promise<
      ORDER BY created_at DESC`,
     [userId, now]
   );
-  return res.rows.map((r) => ({
-    id: r.id,
-    deviceName: r.device_name,
-    createdAt: Number(r.created_at),
-    expiresAt: Number(r.expires_at),
-  }));
+  let markedCurrent = false;
+  return res.rows.map((r) => {
+    const isCurrent =
+      !markedCurrent && Boolean(currentDeviceName) && r.device_name === currentDeviceName;
+    if (isCurrent) markedCurrent = true;
+    return {
+      id: r.id,
+      deviceName: r.device_name,
+      createdAt: Number(r.created_at),
+      expiresAt: Number(r.expires_at),
+      isCurrent,
+    };
+  });
 }
 
 export async function revokeUserDevice(userId: string, tokenId: string): Promise<boolean> {

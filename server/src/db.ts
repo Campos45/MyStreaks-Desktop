@@ -6,8 +6,15 @@ export const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
 });
 
+pool.on("error", (err) => {
+  console.error("[db] unexpected idle PostgreSQL client error:", err);
+});
+
 export async function initDatabase(): Promise<void> {
-  await pool.query(`
+  const client = await pool.connect();
+  try {
+    await client.query("SELECT pg_advisory_lock(88421001)");
+    await client.query(`
     CREATE TABLE IF NOT EXISTS users (
       id TEXT PRIMARY KEY,
       google_sub TEXT UNIQUE,
@@ -45,6 +52,7 @@ export async function initDatabase(): Promise<void> {
 
     ALTER TABLE refresh_tokens ADD COLUMN IF NOT EXISTS revoked_at BIGINT;
     CREATE INDEX IF NOT EXISTS idx_refresh_tokens_hash ON refresh_tokens (token_hash);
+    CREATE INDEX IF NOT EXISTS idx_refresh_tokens_user ON refresh_tokens (user_id);
 
     CREATE TABLE IF NOT EXISTS encrypted_records (
       user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -62,5 +70,11 @@ export async function initDatabase(): Promise<void> {
 
     CREATE INDEX IF NOT EXISTS idx_encrypted_records_rev
       ON encrypted_records (user_id, revision);
+    CREATE INDEX IF NOT EXISTS idx_encrypted_records_deleted
+      ON encrypted_records (deleted_at) WHERE deleted_at IS NOT NULL;
   `);
+  } finally {
+    await client.query("SELECT pg_advisory_unlock(88421001)").catch(() => {});
+    client.release();
+  }
 }

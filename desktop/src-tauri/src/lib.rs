@@ -32,6 +32,11 @@ pub fn run() {
                 app_dir,
             });
             tray::setup_tray(app.handle())?;
+            if std::env::args().any(|arg| arg == "--minimized") {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.hide();
+                }
+            }
             notifications::start_notification_scheduler(app.handle().clone());
             sync_client::start_auto_sync_scheduler(app.handle().clone());
             Ok(())
@@ -80,6 +85,8 @@ pub fn run() {
             commands::archive_task,
             commands::delete_task,
             commands::restore_deleted,
+            commands::permanently_delete_item,
+            commands::empty_trash,
             commands::get_trash_items,
             commands::get_tasks_in_range,
             commands::create_week_activities,
@@ -96,6 +103,7 @@ pub fn run() {
             commands::login_google_oauth,
             commands::adopt_server_key_bundle,
             commands::logout_sync,
+            commands::delete_server_account,
             commands::get_sync_preview,
             commands::sync_now,
             commands::sync_now_with_options,

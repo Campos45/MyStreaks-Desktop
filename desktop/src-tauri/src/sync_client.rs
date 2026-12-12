@@ -4,18 +4,27 @@ use reqwest::blocking::{Client, RequestBuilder, Response};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
+use std::sync::{mpsc, OnceLock};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_notification::NotificationExt;
 
-fn http_client() -> Result<Client, String> {
-    Client::builder()
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(15))
-        .build()
-        .map_err(|e| format!("Erro ao inicializar cliente HTTP: {e}"))
+static HTTP_CLIENT: OnceLock<Result<Client, String>> = OnceLock::new();
+
+fn http_client() -> Result<&'static Client, String> {
+    HTTP_CLIENT
+        .get_or_init(|| {
+            Client::builder()
+                .connect_timeout(Duration::from_secs(5))
+                .timeout(Duration::from_secs(30))
+                .pool_max_idle_per_host(8)
+                .build()
+                .map_err(|e| format!("Erro ao inicializar cliente HTTP: {e}"))
+        })
+        .as_ref()
+        .map_err(|e| e.clone())
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -113,6 +122,8 @@ pub struct DeviceDto {
     pub device_name: String,
     pub created_at: i64,
     pub expires_at: i64,
+    #[serde(default)]
+    pub is_current: bool,
 }
 
 #[derive(Deserialize)]
@@ -384,10 +395,35 @@ pub fn logout_sync(conn: &Connection) -> Result<(), String> {
         }
     }
     conn.execute(
-        "DELETE FROM sync_meta WHERE key IN ('access_token', 'refresh_token', 'email', 'key_bundle_conflict', 'auth_type')",
+        "DELETE FROM sync_meta WHERE key IN ('access_token', 'refresh_token', 'email', 'key_bundle_conflict', 'auth_type', 'last_revision')",
         [],
     )
     .map_err(|e| e.to_string())?;
+    let _ = conn.execute("DELETE FROM sync_conflicts", []);
+    Ok(())
+}
+
+pub fn delete_server_account(conn: &Connection) -> Result<(), String> {
+    let base = get_meta(conn, "server_url").ok_or("URL do servidor não configurado.")?;
+    let mut token = get_meta(conn, "access_token").ok_or("Sessão não autenticada.")?;
+    let mut rt = get_meta(conn, "refresh_token").ok_or("Sessão não autenticada.")?;
+
+    let (resp, maybe_auth) = send_with_refresh(&base, &mut token, &mut rt, |client, tok| {
+        client.delete(format!("{base}/auth/account")).bearer_auth(tok)
+    })?;
+    if let Some(a) = maybe_auth {
+        let _ = set_meta(conn, "access_token", &a.access_token);
+        let _ = set_meta(conn, "refresh_token", &a.refresh_token);
+    }
+    if !resp.status().is_success() {
+        return Err(format!("Falha ao eliminar conta no servidor ({})", resp.status()));
+    }
+    conn.execute(
+        "DELETE FROM sync_meta WHERE key IN ('access_token', 'refresh_token', 'email', 'key_bundle_conflict', 'auth_type', 'last_revision')",
+        [],
+    )
+    .map_err(|e| e.to_string())?;
+    let _ = conn.execute("DELETE FROM sync_conflicts", []);
     Ok(())
 }
 
@@ -764,6 +800,10 @@ pub fn adopt_server_key_bundle(
     conn.execute_batch(&format!("PRAGMA rekey = \"x'{hex_key}'\";"))
         .map_err(|e| format!("Erro ao re-encriptar base de dados local: {e}"))?;
 
+    if use_recovery_key && new_password.is_some() {
+        upload_key_bundle(conn, cfg_path)?;
+    }
+
     // Reset last_revision and mark local entities dirty so sync pulls & reconciles safely
     set_meta(conn, "last_revision", "0")?;
     set_meta(conn, "key_bundle_conflict", "0")?;
@@ -875,10 +915,49 @@ fn table_for_entity(entity_type: &str) -> Result<&'static str, String> {
     }
 }
 
+fn collect_dirty_subtasks_map(conn: &Connection) -> Result<HashMap<String, Vec<Value>>, String> {
+    let mut map: HashMap<String, Vec<Value>> = HashMap::new();
+    let mut stmt = conn
+        .prepare(
+            "SELECT s.task_sync_id, s.sync_id, s.name, s.is_completed, s.order_index
+             FROM subtasks s
+             INNER JOIN tasks t ON t.sync_id = s.task_sync_id
+             WHERE t.is_dirty = 1 AND s.deleted_at IS NULL
+             ORDER BY s.order_index ASC",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |sr| {
+            Ok((
+                sr.get::<_, String>(0)?,
+                serde_json::json!({
+                    "sync_id": sr.get::<_, String>(1)?,
+                    "name": sr.get::<_, String>(2)?,
+                    "is_completed": sr.get::<_, i32>(3)? != 0,
+                    "order_index": sr.get::<_, i32>(4)?,
+                }),
+            ))
+        })
+        .map_err(|e| e.to_string())?;
+    for row in rows.flatten() {
+        map.entry(row.0).or_default().push(row.1);
+    }
+    Ok(map)
+}
+
 fn read_local_entity_json(
     conn: &Connection,
     entity_type: &str,
     sync_id: &str,
+) -> Result<Option<(Value, i64, Option<i64>, i64)>, String> {
+    read_local_entity_json_with_subs(conn, entity_type, sync_id, None)
+}
+
+fn read_local_entity_json_with_subs(
+    conn: &Connection,
+    entity_type: &str,
+    sync_id: &str,
+    preloaded_subs: Option<&mut HashMap<String, Vec<Value>>>,
 ) -> Result<Option<(Value, i64, Option<i64>, i64)>, String> {
     match entity_type {
         "streak" => {
@@ -938,24 +1017,29 @@ fn read_local_entity_json(
                 .map_err(|e| e.to_string())?;
             let mut res = rows.next().transpose().map_err(|e| e.to_string())?;
             if let Some((ref mut val, _, _, _)) = res {
-                let mut sub_stmt = conn
-                    .prepare(
-                        "SELECT sync_id, name, is_completed, order_index
-                         FROM subtasks WHERE task_sync_id = ?1 AND deleted_at IS NULL ORDER BY order_index ASC",
-                    )
-                    .map_err(|e| e.to_string())?;
-                let subs: Vec<Value> = sub_stmt
-                    .query_map(params![sync_id], |sr| {
-                        Ok(serde_json::json!({
-                            "sync_id": sr.get::<_, String>(0)?,
-                            "name": sr.get::<_, String>(1)?,
-                            "is_completed": sr.get::<_, i32>(2)? != 0,
-                            "order_index": sr.get::<_, i32>(3)?,
-                        }))
-                    })
-                    .map_err(|e| e.to_string())?
-                    .flatten()
-                    .collect();
+                let subs: Vec<Value> = if let Some(map) = preloaded_subs {
+                    map.remove(sync_id).unwrap_or_default()
+                } else {
+                    let mut sub_stmt = conn
+                        .prepare(
+                            "SELECT sync_id, name, is_completed, order_index
+                             FROM subtasks WHERE task_sync_id = ?1 AND deleted_at IS NULL ORDER BY order_index ASC",
+                        )
+                        .map_err(|e| e.to_string())?;
+                    let collected: Vec<Value> = sub_stmt
+                        .query_map(params![sync_id], |sr| {
+                            Ok(serde_json::json!({
+                                "sync_id": sr.get::<_, String>(0)?,
+                                "name": sr.get::<_, String>(1)?,
+                                "is_completed": sr.get::<_, i32>(2)? != 0,
+                                "order_index": sr.get::<_, i32>(3)?,
+                            }))
+                        })
+                        .map_err(|e| e.to_string())?
+                        .flatten()
+                        .collect();
+                    collected
+                };
                 if let Some(obj) = val.as_object_mut() {
                     obj.insert("subtasks".to_string(), Value::Array(subs));
                 }
@@ -1169,6 +1253,14 @@ fn apply_remote_entity_json(
             .map_err(|e| e.to_string())?;
         }
         "tag" => {
+            let new_name = v["name"].as_str().unwrap_or("");
+            let prev_name: Option<String> = conn
+                .query_row(
+                    "SELECT name FROM tags WHERE sync_id = ?1",
+                    params![sync_id],
+                    |r| r.get(0),
+                )
+                .ok();
             conn.execute(
                 "INSERT INTO tags (sync_id, name, color, type, updated_at, deleted_at, base_revision, is_dirty)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)
@@ -1178,7 +1270,7 @@ fn apply_remote_entity_json(
                     base_revision = excluded.base_revision, is_dirty = 0",
                 params![
                     sync_id,
-                    v["name"].as_str().unwrap_or(""),
+                    new_name,
                     v["color"].as_str().unwrap_or("#757575"),
                     v["type"].as_str().unwrap_or("S"),
                     updated_at,
@@ -1187,18 +1279,38 @@ fn apply_remote_entity_json(
                 ],
             )
             .map_err(|e| e.to_string())?;
+            if let Some(old_name) = prev_name {
+                if !new_name.is_empty() && old_name != new_name {
+                    for tbl in ["streaks", "tasks", "lists"] {
+                        let _ = conn.execute(
+                            &format!(
+                                "UPDATE {tbl} SET tag = ?1 WHERE deleted_at IS NULL AND tag IS NOT NULL AND LOWER(tag) = LOWER(?2)"
+                            ),
+                            params![new_name, old_name],
+                        );
+                    }
+                }
+            }
         }
         "diary" => {
+            let date_iso = v["date_iso"].as_str().unwrap_or("1970-01-01");
+            // Prevent UNIQUE(date_iso) constraint violation when another device generated a different sync_id for the same calendar date
+            conn.execute(
+                "DELETE FROM diary_entries WHERE date_iso = ?1 AND sync_id != ?2",
+                params![date_iso, sync_id],
+            )
+            .map_err(|e| e.to_string())?;
             conn.execute(
                 "INSERT INTO diary_entries (sync_id, date_iso, content, mood, updated_at, deleted_at, base_revision, is_dirty)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)
                  ON CONFLICT(sync_id) DO UPDATE SET
+                    date_iso = excluded.date_iso,
                     content = excluded.content, mood = excluded.mood,
                     updated_at = excluded.updated_at, deleted_at = excluded.deleted_at,
                     base_revision = excluded.base_revision, is_dirty = 0",
                 params![
                     sync_id,
-                    v["date_iso"].as_str().unwrap_or("1970-01-01"),
+                    date_iso,
                     v["content"].as_str().unwrap_or(""),
                     v["mood"].as_str(),
                     updated_at,
@@ -1377,6 +1489,7 @@ fn collect_sync_snapshot(conn: &Connection) -> Result<SyncSnapshot, String> {
     let device_name = get_meta(conn, "device_name").unwrap_or_else(|| "MyStreaks Desktop".into());
 
     let mut dirty_plain = HashMap::new();
+    let mut dirty_subtasks = collect_dirty_subtasks_map(conn)?;
     for entity_type in ["streak", "task", "list", "tag", "diary"] {
         let table = table_for_entity(entity_type)?;
         let mut stmt = conn
@@ -1389,8 +1502,13 @@ fn collect_sync_snapshot(conn: &Connection) -> Result<SyncSnapshot, String> {
             .collect();
 
         for sync_id in ids {
+            let subs_opt = if entity_type == "task" {
+                Some(&mut dirty_subtasks)
+            } else {
+                None
+            };
             if let Some((val, updated_at, deleted_at, base_rev)) =
-                read_local_entity_json(conn, entity_type, &sync_id)?
+                read_local_entity_json_with_subs(conn, entity_type, &sync_id, subs_opt)?
             {
                 dirty_plain.insert(
                     (entity_type.to_string(), sync_id),
@@ -1455,7 +1573,7 @@ fn fetch_all_pulled_items(
             refresh_token,
             |client, tok| {
                 client
-                    .get(format!("{base}/sync/pull?since_revision={cursor}&limit=200"))
+                    .get(format!("{base}/sync/pull?since_revision={cursor}&limit=500"))
                     .bearer_auth(tok)
             },
         )?;
@@ -1575,8 +1693,8 @@ fn execute_network_sync(
         }
     }
 
-    // 2. Paginated pull
-    let (pulled_items, final_cursor) = fetch_all_pulled_items(
+    // 2. Paginated pull (skip records just pushed by this run)
+    let (mut pulled_items, final_cursor) = fetch_all_pulled_items(
         &snap.base,
         &mut access_token,
         &mut refresh_token,
@@ -1584,6 +1702,15 @@ fn execute_network_sync(
         dek,
         snap.since_rev,
     )?;
+    if !applied_all.is_empty() && !pulled_items.is_empty() {
+        let just_pushed: HashSet<(String, String, i64)> = applied_all
+            .iter()
+            .map(|a| (a.entity_type.clone(), a.sync_id.clone(), a.new_revision))
+            .collect();
+        pulled_items.retain(|item| {
+            !just_pushed.contains(&(item.entity_type.clone(), item.sync_id.clone(), item.revision))
+        });
+    }
 
     Ok(NetworkSyncOutput {
         refreshed_auth,
@@ -1801,6 +1928,7 @@ pub fn save_local_checkpoint(
     let now = chrono::Utc::now().timestamp_millis();
     let id = format!("cp_{now}");
     let path = dir.join(format!("{id}.json"));
+    let meta_path = dir.join(format!("{id}.meta"));
     let payload = serde_json::json!({
         "id": id,
         "created_at": now,
@@ -1810,11 +1938,23 @@ pub fn save_local_checkpoint(
     let bytes = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
     std::fs::write(&path, &bytes).map_err(|e| format!("Erro ao guardar checkpoint: {e}"))?;
 
+    let size_bytes = bytes.len() as u64;
+    let meta_payload = serde_json::json!({
+        "id": id,
+        "created_at": now,
+        "reason": reason,
+        "size_bytes": size_bytes,
+    });
+    if let Ok(meta_bytes) = serde_json::to_vec(&meta_payload) {
+        let _ = std::fs::write(&meta_path, meta_bytes);
+    }
+
     // Retain newest 5 checkpoints
     if let Ok(mut list) = list_local_checkpoints(app_dir) {
         if list.len() > 5 {
             for old in list.drain(5..) {
                 let _ = std::fs::remove_file(dir.join(format!("{}.json", old.id)));
+                let _ = std::fs::remove_file(dir.join(format!("{}.meta", old.id)));
             }
         }
     }
@@ -1823,7 +1963,7 @@ pub fn save_local_checkpoint(
         id,
         created_at: now,
         reason: reason.to_string(),
-        size_bytes: bytes.len() as u64,
+        size_bytes,
     })
 }
 
@@ -1839,12 +1979,21 @@ pub fn list_local_checkpoints(app_dir: &Path) -> Result<Vec<LocalCheckpointDto>,
         if path.extension().and_then(|s| s.to_str()) != Some("json") {
             continue;
         }
-        if let Ok(raw) = std::fs::read_to_string(&path) {
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        let meta_path = dir.join(format!("{stem}.meta"));
+        let meta_raw = std::fs::read_to_string(&meta_path)
+            .ok()
+            .or_else(|| std::fs::read_to_string(&path).ok());
+
+        if let Some(raw) = meta_raw {
             if let Ok(val) = serde_json::from_str::<Value>(&raw) {
                 let id = val["id"].as_str().unwrap_or("").to_string();
                 let created_at = val["created_at"].as_i64().unwrap_or(0);
                 let reason = val["reason"].as_str().unwrap_or("Pré-sincronização").to_string();
-                let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(raw.len() as u64);
+                let size_bytes = val["size_bytes"]
+                    .as_u64()
+                    .or_else(|| entry.metadata().ok().map(|m| m.len()))
+                    .unwrap_or(raw.len() as u64);
                 if !id.is_empty() {
                     items.push(LocalCheckpointDto {
                         id,
@@ -1884,26 +2033,28 @@ pub fn restore_local_checkpoint(
     crate::importer::import_backup_json(conn, &plain)
 }
 
-fn apply_network_sync_output(
-    app: &AppHandle,
+fn persist_push_stage(
     conn: &Connection,
     snap: &SyncSnapshot,
-    out: NetworkSyncOutput,
-) -> Result<SyncResultDto, String> {
-    if let Some(auth) = &out.refreshed_auth {
-        set_meta(conn, "access_token", &auth.access_token)?;
-        set_meta(conn, "refresh_token", &auth.refresh_token)?;
+    refreshed_auth: Option<&AuthResponse>,
+    applied: &[AppliedItem],
+    push_conflicts: &[DecryptedConflictItem],
+    now: i64,
+) -> Result<usize, String> {
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    if let Some(auth) = refreshed_auth {
+        set_meta(&tx, "access_token", &auth.access_token)?;
+        set_meta(&tx, "refresh_token", &auth.refresh_token)?;
     }
 
-    for a in &out.applied {
+    for a in applied {
         let table = table_for_entity(&a.entity_type)?;
         let expected_ua = snap
             .dirty_plain
             .get(&(a.entity_type.clone(), a.sync_id.clone()))
             .map(|x| x.3)
             .unwrap_or(0);
-        // Only clear is_dirty if the row wasn't modified locally during the network call
-        conn.execute(
+        tx.execute(
             &format!(
                 "UPDATE {table} SET base_revision = ?1, is_dirty = CASE WHEN updated_at = ?2 THEN 0 ELSE is_dirty END WHERE sync_id = ?3"
             ),
@@ -1912,11 +2063,9 @@ fn apply_network_sync_output(
         .map_err(|e| e.to_string())?;
     }
 
-    let now = chrono::Utc::now().timestamp_millis();
     let mut conflicts_created = 0usize;
-
-    for c in out.push_conflicts {
-        let local_opt = read_local_entity_json(conn, &c.entity_type, &c.sync_id)?;
+    for c in push_conflicts {
+        let local_opt = read_local_entity_json(&tx, &c.entity_type, &c.sync_id)?;
         let local_str = local_opt.map(|(v, _, _, _)| v.to_string());
         let label = c.remote_val["name"]
             .as_str()
@@ -1931,7 +2080,7 @@ fn apply_network_sync_output(
         .to_string();
 
         if upsert_conflict(
-            conn,
+            &tx,
             &c.entity_type,
             &c.sync_id,
             &format!("rev:{}", c.server_revision),
@@ -1944,10 +2093,31 @@ fn apply_network_sync_output(
         }
     }
 
+    // Prune resolved conflicts older than 30 days
+    let prune_cutoff = chrono::Utc::now().timestamp_millis() - 30 * 24 * 60 * 60 * 1000;
+    let _ = tx.execute(
+        "DELETE FROM sync_conflicts WHERE resolved = 1 AND created_at < ?1",
+        params![prune_cutoff],
+    );
+
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(conflicts_created)
+}
+
+fn apply_pull_stage(
+    app: &AppHandle,
+    conn: &Connection,
+    pushed_count: usize,
+    mut conflicts_created: usize,
+    pulled_items: Vec<DecryptedPullItem>,
+    final_cursor: i64,
+    now: i64,
+) -> Result<SyncResultDto, String> {
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
     let mut pulled = 0usize;
-    for item in out.pulled_items {
+    for item in pulled_items {
         let table = table_for_entity(&item.entity_type)?;
-        let is_dirty_local: i32 = conn
+        let is_dirty_local: i32 = tx
             .query_row(
                 &format!("SELECT is_dirty FROM {table} WHERE sync_id = ?1"),
                 params![item.sync_id],
@@ -1956,7 +2126,7 @@ fn apply_network_sync_output(
             .unwrap_or(0);
 
         if is_dirty_local == 1 {
-            let local_opt = read_local_entity_json(conn, &item.entity_type, &item.sync_id)?;
+            let local_opt = read_local_entity_json(&tx, &item.entity_type, &item.sync_id)?;
             let local_str = local_opt.map(|(v, _, _, _)| v.to_string());
             let label = item.remote_val["name"]
                 .as_str()
@@ -1971,7 +2141,7 @@ fn apply_network_sync_output(
             .to_string();
 
             if upsert_conflict(
-                conn,
+                &tx,
                 &item.entity_type,
                 &item.sync_id,
                 &format!("rev:{}", item.revision),
@@ -1984,7 +2154,7 @@ fn apply_network_sync_output(
             }
         } else {
             apply_remote_entity_json(
-                conn,
+                &tx,
                 &item.entity_type,
                 &item.sync_id,
                 &item.remote_val,
@@ -1996,7 +2166,15 @@ fn apply_network_sync_output(
         }
     }
 
-    set_meta(conn, "last_revision", &out.final_cursor.to_string())?;
+    set_meta(&tx, "last_revision", &final_cursor.to_string())?;
+    // Prune resolved conflicts older than 30 days
+    let prune_cutoff = chrono::Utc::now().timestamp_millis() - 30 * 24 * 60 * 60 * 1000;
+    let _ = tx.execute(
+        "DELETE FROM sync_conflicts WHERE resolved = 1 AND created_at < ?1",
+        params![prune_cutoff],
+    );
+
+    tx.commit().map_err(|e| e.to_string())?;
 
     if conflicts_created > 0 {
         let _ = app
@@ -2010,11 +2188,37 @@ fn apply_network_sync_output(
     }
 
     Ok(SyncResultDto {
-        pushed: out.applied.len(),
+        pushed: pushed_count,
         pulled,
         conflicts_created,
-        latest_revision: out.final_cursor,
+        latest_revision: final_cursor,
     })
+}
+
+fn apply_network_sync_output(
+    app: &AppHandle,
+    conn: &Connection,
+    snap: &SyncSnapshot,
+    out: NetworkSyncOutput,
+) -> Result<SyncResultDto, String> {
+    let now = chrono::Utc::now().timestamp_millis();
+    let conflicts_created = persist_push_stage(
+        conn,
+        snap,
+        out.refreshed_auth.as_ref(),
+        &out.applied,
+        &out.push_conflicts,
+        now,
+    )?;
+    apply_pull_stage(
+        app,
+        conn,
+        out.applied.len(),
+        conflicts_created,
+        out.pulled_items,
+        out.final_cursor,
+        now,
+    )
 }
 
 pub fn sync_now(app: &AppHandle, conn: &Connection, dek: &[u8; 32]) -> Result<SyncResultDto, String> {
@@ -2053,7 +2257,11 @@ pub fn sync_now_state_with_options(
     let out = match execute_network_sync(&snap, &dek, force_overwrite_older) {
         Ok(o) => o,
         Err(err) => {
-            let st = if err.contains("rede") || err.contains("timeout") || err.contains("ligação") {
+            let st = if err.contains("rede")
+                || err.contains("timeout")
+                || err.contains("ligação")
+                || err.contains("contactar")
+            {
                 "offline"
             } else {
                 "error"
@@ -2070,6 +2278,20 @@ pub fn sync_now_state_with_options(
         }
     };
 
+    // Persist rotated tokens, applied pushes, and push conflicts BEFORE evaluating background pull safety brake
+    let push_conflicts_created = {
+        let db_guard = state.db.lock().map_err(|e| e.to_string())?;
+        let conn = db_guard.as_ref().ok_or("Cofre bloqueado.")?;
+        persist_push_stage(
+            conn,
+            &snap,
+            out.refreshed_auth.as_ref(),
+            &out.applied,
+            &out.push_conflicts,
+            now,
+        )?
+    };
+
     if is_background && !out.pulled_items.is_empty() {
         let dummy_summary = SyncSummaryResp {
             latest_revision: out.final_cursor,
@@ -2081,6 +2303,9 @@ pub fn sync_now_state_with_options(
         };
         let preview = analyze_sync_preview(&dummy_summary, &snap, &local_meta, local_active, &out.pulled_items);
         if preview.remote_older_count > 0 || preview.pull_delete_count >= 3 {
+            if let Ok(mut paused) = state.pause_auto_sync.lock() {
+                *paused = true;
+            }
             let msg = format!(
                 "Sincronização automática pausada: {} registo(s) mais antigo(s) / {} eliminação(ões). Abre a pré-visualização para confirmar.",
                 preview.remote_older_count, preview.pull_delete_count
@@ -2114,7 +2339,15 @@ pub fn sync_now_state_with_options(
             };
             let _ = save_local_checkpoint(&state.app_dir, conn, &dek, reason);
         }
-        apply_network_sync_output(app, conn, &snap, out)?
+        apply_pull_stage(
+            app,
+            conn,
+            out.applied.len(),
+            push_conflicts_created,
+            out.pulled_items,
+            out.final_cursor,
+            now,
+        )?
     };
 
     if !is_background {
@@ -2178,12 +2411,18 @@ fn merge_streak_dates_json(local_val: &Value, remote_val: &Value) -> Value {
         }
     }
     let merged: Vec<i64> = by_day.into_values().collect();
+    let stype = remote_val["type"]
+        .as_str()
+        .or_else(|| local_val["type"].as_str())
+        .unwrap_or("D");
+    let history_json = crate::commands::compute_history_json(&merged, stype);
     let mut out = remote_val.clone();
     if let Some(obj) = out.as_object_mut() {
         obj.insert(
             "completed_dates_json".to_string(),
             Value::String(serde_json::to_string(&merged).unwrap_or_else(|_| "[]".into())),
         );
+        obj.insert("history_json".to_string(), Value::String(history_json));
     }
     out
 }
@@ -2194,8 +2433,9 @@ pub fn resolve_sync_conflicts(
     rejected_ids: Vec<i64>,
     merged_streak_ids: Vec<i64>,
 ) -> Result<(), String> {
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
     for cid in accepted_ids {
-        let row: Option<(String, String, Option<String>)> = conn
+        let row: Option<(String, String, Option<String>)> = tx
             .query_row(
                 "SELECT entity_type, entity_sync_id, remote_value FROM sync_conflicts WHERE id = ?1",
                 params![cid],
@@ -2208,10 +2448,10 @@ pub fn resolve_sync_conflicts(
                 let rev = wrapper["revision"].as_i64().unwrap_or(0);
                 let ua = wrapper["updated_at"].as_i64().unwrap_or(0);
                 let da = wrapper["deleted_at"].as_i64();
-                apply_remote_entity_json(conn, &entity_type, &sync_id, &wrapper["entity"], rev, ua, da)?;
+                apply_remote_entity_json(&tx, &entity_type, &sync_id, &wrapper["entity"], rev, ua, da)?;
             }
         }
-        conn.execute(
+        tx.execute(
             "UPDATE sync_conflicts SET resolved = 1 WHERE id = ?1",
             params![cid],
         )
@@ -2219,7 +2459,7 @@ pub fn resolve_sync_conflicts(
     }
 
     for cid in merged_streak_ids {
-        let row: Option<(String, String, Option<String>, Option<String>)> = conn
+        let row: Option<(String, String, Option<String>, Option<String>)> = tx
             .query_row(
                 "SELECT entity_type, entity_sync_id, local_value, remote_value FROM sync_conflicts WHERE id = ?1",
                 params![cid],
@@ -2227,6 +2467,7 @@ pub fn resolve_sync_conflicts(
             )
             .ok();
 
+        let mut merged_ok = false;
         if let Some((entity_type, sync_id, Some(local_json), Some(remote_json))) = row {
             if entity_type == "streak" {
                 if let (Ok(local_val), Ok(wrapper)) = (
@@ -2234,26 +2475,30 @@ pub fn resolve_sync_conflicts(
                     serde_json::from_str::<Value>(&remote_json),
                 ) {
                     let rev = wrapper["revision"].as_i64().unwrap_or(0);
+                    let remote_deleted = wrapper["deleted_at"].as_i64();
                     let merged_val = merge_streak_dates_json(&local_val, &wrapper["entity"]);
                     let now = chrono::Utc::now().timestamp_millis();
-                    apply_remote_entity_json(conn, "streak", &sync_id, &merged_val, rev, now, None)?;
-                    conn.execute(
+                    apply_remote_entity_json(&tx, "streak", &sync_id, &merged_val, rev, now, remote_deleted)?;
+                    tx.execute(
                         "UPDATE streaks SET is_dirty = 1 WHERE sync_id = ?1",
                         params![sync_id],
                     )
                     .map_err(|e| e.to_string())?;
+                    merged_ok = true;
                 }
             }
         }
-        conn.execute(
-            "UPDATE sync_conflicts SET resolved = 1 WHERE id = ?1",
-            params![cid],
-        )
-        .map_err(|e| e.to_string())?;
+        if merged_ok {
+            tx.execute(
+                "UPDATE sync_conflicts SET resolved = 1 WHERE id = ?1",
+                params![cid],
+            )
+            .map_err(|e| e.to_string())?;
+        }
     }
 
     for cid in rejected_ids {
-        let row: Option<(String, String, Option<String>)> = conn
+        let row: Option<(String, String, Option<String>)> = tx
             .query_row(
                 "SELECT entity_type, entity_sync_id, remote_value FROM sync_conflicts WHERE id = ?1",
                 params![cid],
@@ -2265,20 +2510,28 @@ pub fn resolve_sync_conflicts(
             if let Ok(wrapper) = serde_json::from_str::<Value>(&remote_json) {
                 let server_rev = wrapper["revision"].as_i64().unwrap_or(0);
                 let table = table_for_entity(&entity_type)?;
-                conn.execute(
+                tx.execute(
                     &format!("UPDATE {table} SET base_revision = ?1, is_dirty = 1 WHERE sync_id = ?2"),
                     params![server_rev, sync_id],
                 )
                 .map_err(|e| e.to_string())?;
             }
         }
-        conn.execute(
+        tx.execute(
             "UPDATE sync_conflicts SET resolved = 1 WHERE id = ?1",
             params![cid],
         )
         .map_err(|e| e.to_string())?;
     }
 
+    // Prune resolved conflicts older than 30 days
+    let prune_cutoff = chrono::Utc::now().timestamp_millis() - 30 * 24 * 60 * 60 * 1000;
+    let _ = tx.execute(
+        "DELETE FROM sync_conflicts WHERE resolved = 1 AND created_at < ?1",
+        params![prune_cutoff],
+    );
+
+    tx.commit().map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -2345,12 +2598,13 @@ pub fn restore_server_backup_slot(
 
     let body: BackupDownloadResp = resp.json().map_err(|e| e.to_string())?;
     let now = chrono::Utc::now().timestamp_millis();
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
     let mut restored = 0usize;
     for rec in body.snapshot.records {
         let plain = crypto::decrypt_e2ee_payload(dek, &rec.ciphertext_b64)?;
         let val: Value = serde_json::from_str(&plain).map_err(|e| e.to_string())?;
         apply_remote_entity_json(
-            conn,
+            &tx,
             &rec.entity_type,
             &rec.sync_id,
             &val,
@@ -2359,13 +2613,21 @@ pub fn restore_server_backup_slot(
             rec.deleted_at,
         )?;
         let table = table_for_entity(&rec.entity_type)?;
-        conn.execute(
+        tx.execute(
             &format!("UPDATE {table} SET is_dirty = 1 WHERE sync_id = ?1"),
             params![rec.sync_id],
         )
         .map_err(|e| e.to_string())?;
         restored += 1;
     }
+    // Prune resolved conflicts older than 30 days
+    let prune_cutoff = chrono::Utc::now().timestamp_millis() - 30 * 24 * 60 * 60 * 1000;
+    let _ = tx.execute(
+        "DELETE FROM sync_conflicts WHERE resolved = 1 AND created_at < ?1",
+        params![prune_cutoff],
+    );
+
+    tx.commit().map_err(|e| e.to_string())?;
     Ok(restored)
 }
 
@@ -2408,7 +2670,7 @@ pub fn revoke_device(conn: &Connection, device_id: &str) -> Result<(), String> {
     Ok(())
 }
 
-static DEBOUNCE_SYNC_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DEBOUNCE_TX: OnceLock<mpsc::Sender<AppHandle>> = OnceLock::new();
 
 fn can_auto_sync_now(state: &AppState) -> bool {
     let paused = state
@@ -2429,21 +2691,30 @@ fn can_auto_sync_now(state: &AppState) -> bool {
 }
 
 pub fn schedule_debounced_sync(app: AppHandle) {
-    use std::sync::atomic::Ordering;
-    let gen = DEBOUNCE_SYNC_GEN.fetch_add(1, Ordering::SeqCst) + 1;
-    std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(1200));
-        if DEBOUNCE_SYNC_GEN.load(Ordering::SeqCst) != gen {
-            return;
-        }
-        let state = app.state::<AppState>();
-        if !can_auto_sync_now(&state) {
-            return;
-        }
-        if let Ok(res) = sync_now_state_with_options(&app, &state, true, false) {
-            let _ = app.emit("sync-completed", res);
-        }
+    let tx = DEBOUNCE_TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<AppHandle>();
+        std::thread::spawn(move || {
+            let quiet = Duration::from_millis(1200);
+            while let Ok(mut pending_app) = rx.recv() {
+                loop {
+                    match rx.recv_timeout(quiet) {
+                        Ok(newer) => pending_app = newer,
+                        Err(mpsc::RecvTimeoutError::Timeout) => break,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                    }
+                }
+                let state = pending_app.state::<AppState>();
+                if !can_auto_sync_now(&state) {
+                    continue;
+                }
+                if let Ok(res) = sync_now_state_with_options(&pending_app, &state, true, false) {
+                    let _ = pending_app.emit("sync-completed", res);
+                }
+            }
+        });
+        tx
     });
+    let _ = tx.send(app);
 }
 
 pub fn start_realtime_sync_listener(app: AppHandle) {
@@ -2452,7 +2723,7 @@ pub fn start_realtime_sync_listener(app: AppHandle) {
         std::thread::sleep(std::time::Duration::from_secs(6));
         let sse_client = match Client::builder()
             .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(90))
+            .tcp_keepalive(Some(Duration::from_secs(30)))
             .build()
         {
             Ok(c) => c,
@@ -2517,6 +2788,15 @@ pub fn start_realtime_sync_listener(app: AppHandle) {
                                 if let Some(json_str) = trimmed.strip_prefix("data:") {
                                     if let Ok(val) = serde_json::from_str::<Value>(json_str.trim()) {
                                         let remote_rev = val["latestRevision"].as_i64().unwrap_or(0);
+                                        if let Ok(db_guard) = state.db.lock() {
+                                            if let Some(conn) = db_guard.as_ref() {
+                                                if let Some(cur) = get_meta(conn, "last_revision")
+                                                    .and_then(|v| v.parse::<i64>().ok())
+                                                {
+                                                    local_rev = local_rev.max(cur);
+                                                }
+                                            }
+                                        }
                                         if remote_rev > local_rev && can_auto_sync_now(&state) {
                                             if let Ok(res) = sync_now_state_with_options(&app, &state, true, false) {
                                                 local_rev = res.latest_revision;
@@ -2530,12 +2810,22 @@ pub fn start_realtime_sync_listener(app: AppHandle) {
                     }
                 }
                 Ok(resp) if resp.status().as_u16() == 401 => {
-                    if let Ok(db_guard) = state.db.lock() {
+                    let refreshed_ok = if let Ok(db_guard) = state.db.lock() {
                         if let Some(conn) = db_guard.as_ref() {
-                            let _ = refresh_access_token(conn, &base);
+                            refresh_access_token(conn, &base).is_ok()
+                        } else {
+                            false
                         }
+                    } else {
+                        false
+                    };
+                    if refreshed_ok {
+                        backoff_secs = 2;
+                        std::thread::sleep(std::time::Duration::from_secs(1));
+                    } else {
+                        std::thread::sleep(std::time::Duration::from_secs(backoff_secs));
+                        backoff_secs = (backoff_secs * 2).min(60);
                     }
-                    std::thread::sleep(std::time::Duration::from_secs(1));
                 }
                 _ => {
                     std::thread::sleep(std::time::Duration::from_secs(backoff_secs));
@@ -2660,16 +2950,17 @@ mod tests {
 
         resolve_sync_conflicts(conn, vec![], vec![], vec![1]).unwrap();
 
-        let (dates_json, base_rev, dirty): (String, i64, i32) = conn
+        let (dates_json, history_json, base_rev, dirty): (String, String, i64, i32) = conn
             .query_row(
-                "SELECT completed_dates_json, base_revision, is_dirty FROM streaks WHERE sync_id = 's-1'",
+                "SELECT completed_dates_json, history_json, base_revision, is_dirty FROM streaks WHERE sync_id = 's-1'",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .unwrap();
         let parsed: Vec<i64> = serde_json::from_str(&dates_json).unwrap();
         assert_eq!(parsed.len(), 3);
         assert!(parsed.contains(&d1) && parsed.contains(&d2) && parsed.contains(&d3));
+        assert_ne!(history_json, "[]");
         assert_eq!(base_rev, 5);
         assert_eq!(dirty, 1);
     }
@@ -2755,6 +3046,7 @@ mod tests {
             .unwrap();
 
         let cp = save_local_checkpoint(&db.dir, &db.conn, &dek, "Teste checkpoint").unwrap();
+        assert!(db.dir.join("checkpoints").join(format!("{}.meta", cp.id)).exists());
         let list = list_local_checkpoints(&db.dir).unwrap();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].id, cp.id);

@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { pool } from "./db.js";
@@ -15,8 +16,18 @@ function getBackupBaseDir(): string {
   return process.env.BACKUP_DIR || path.resolve("backups");
 }
 
-function sha256Hex(content: string): string {
-  return crypto.createHash("sha256").update(content, "utf8").digest("hex");
+function sha256BufferHex(buf: Buffer): string {
+  return crypto.createHash("sha256").update(buf).digest("hex");
+}
+
+function sha256FileStreamHex(filePath: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const hash = crypto.createHash("sha256");
+    const stream = fsSync.createReadStream(filePath);
+    stream.on("data", (chunk) => hash.update(chunk));
+    stream.on("end", () => resolve(hash.digest("hex")));
+    stream.on("error", reject);
+  });
 }
 
 async function fileExists(p: string): Promise<boolean> {
@@ -28,29 +39,70 @@ async function fileExists(p: string): Promise<boolean> {
   }
 }
 
-export async function runBackupForUser(userId: string): Promise<{ sha256: string; recordCount: number }> {
-  const userRes = await pool.query<{ id: string; email: string; next_revision: string }>(
-    "SELECT id, email, next_revision FROM users WHERE id = $1",
-    [userId]
-  );
-  if (userRes.rows.length === 0) {
-    throw new Error("Utilizador não encontrado.");
-  }
+const activeUserBackups = new Map<string, Promise<{ sha256: string; recordCount: number }>>();
 
-  const recordsRes = await pool.query<{
-    entity_type: string;
-    sync_id: string;
-    revision: string;
-    ciphertext_b64: string;
-    updated_at: string;
-    deleted_at: string | null;
-  }>(
-    `SELECT entity_type, sync_id, revision, ciphertext_b64, updated_at, deleted_at
-     FROM encrypted_records
-     WHERE user_id = $1
-     ORDER BY revision ASC`,
-    [userId]
-  );
+export class BackupError extends Error {
+  constructor(
+    public readonly statusCode: number,
+    message: string
+  ) {
+    super(message);
+  }
+}
+
+export function runBackupForUser(userId: string): Promise<{ sha256: string; recordCount: number }> {
+  const running = activeUserBackups.get(userId);
+  if (running) return running;
+  const p = runBackupForUserInner(userId).finally(() => {
+    activeUserBackups.delete(userId);
+  });
+  activeUserBackups.set(userId, p);
+  return p;
+}
+
+async function runBackupForUserInner(userId: string): Promise<{ sha256: string; recordCount: number }> {
+  const client = await pool.connect();
+  let userRow;
+  let recordsRes;
+  try {
+    await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+    const userRes = await client.query<{
+      id: string;
+      email: string | null;
+      username: string | null;
+      auth_type: string;
+      key_bundle_json: string | null;
+      next_revision: string;
+    }>(
+      "SELECT id, email, username, auth_type, key_bundle_json, next_revision FROM users WHERE id = $1",
+      [userId]
+    );
+    if (userRes.rows.length === 0) {
+      throw new BackupError(404, "Utilizador não encontrado.");
+    }
+    userRow = userRes.rows[0];
+
+    recordsRes = await client.query<{
+      entity_type: string;
+      sync_id: string;
+      revision: string;
+      ciphertext_b64: string;
+      updated_at: string;
+      deleted_at: string | null;
+    }>(
+      `SELECT entity_type, sync_id, revision, ciphertext_b64, updated_at, deleted_at
+       FROM encrypted_records
+       WHERE user_id = $1
+       ORDER BY revision ASC`,
+      [userId]
+    );
+    await client.query("COMMIT");
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
 
   const normalizedRecords = recordsRes.rows.map((r) => ({
     entity_type: r.entity_type,
@@ -65,28 +117,38 @@ export async function runBackupForUser(userId: string): Promise<{ sha256: string
     version: 1,
     exportedAt: new Date().toISOString(),
     userId,
-    nextRevision: Number(userRes.rows[0].next_revision),
+    authType: userRow.auth_type,
+    username: userRow.username,
+    keyBundleJson: userRow.key_bundle_json,
+    nextRevision: Number(userRow.next_revision),
     records: normalizedRecords,
   };
 
-  const json = JSON.stringify(snapshot, null, 2);
-  const expectedHash = sha256Hex(json);
+  const jsonBuf = Buffer.from(JSON.stringify(snapshot), "utf8");
+  const expectedHash = sha256BufferHex(jsonBuf);
 
   const userDir = path.join(getBackupBaseDir(), `user_${userId}`);
   await fs.mkdir(userDir, { recursive: true });
 
-  const tmpData = path.join(userDir, "backup_tmp.json");
-  const tmpHash = path.join(userDir, "backup_tmp.json.sha256");
+  const tmpSuffix = crypto.randomUUID();
+  const tmpData = path.join(userDir, `backup_tmp_${tmpSuffix}.json`);
+  const tmpHash = path.join(userDir, `backup_tmp_${tmpSuffix}.json.sha256`);
 
-  await fs.writeFile(tmpData, json, "utf8");
+  const fh = await fs.open(tmpData, "w");
+  try {
+    await fh.writeFile(jsonBuf);
+    await fh.sync();
+  } finally {
+    await fh.close();
+  }
   await fs.writeFile(tmpHash, `${expectedHash}\n`, "utf8");
 
-  // Verify temp write integrity before rotating existing backups
-  const readBack = await fs.readFile(tmpData, "utf8");
-  if (sha256Hex(readBack) !== expectedHash) {
-    throw new Error("Falha na verificação SHA-256 do backup temporário; rotação abortada.");
+  // Verify temp write integrity via streaming hash (avoids duplicating JSON in V8 heap)
+  if ((await sha256FileStreamHex(tmpData)) !== expectedHash) {
+    await fs.rm(tmpData, { force: true }).catch(() => {});
+    await fs.rm(tmpHash, { force: true }).catch(() => {});
+    throw new BackupError(500, "Falha na verificação SHA-256 do backup temporário; rotação abortada.");
   }
-  JSON.parse(readBack);
 
   // Rotate: 2 -> 3, 1 -> 2, tmp -> 1
   const slotPath = (n: number) => path.join(userDir, `backup_${n}.json`);
@@ -131,11 +193,13 @@ export async function getUserBackupStatus(userId: string): Promise<BackupSlotInf
     }
 
     const stat = await fs.stat(dataFile);
-    const content = await fs.readFile(dataFile, "utf8");
     let sha256Valid = false;
     if (await fileExists(hashFile)) {
-      const storedHash = (await fs.readFile(hashFile, "utf8")).trim();
-      sha256Valid = sha256Hex(content) === storedHash;
+      const [actualHash, storedHash] = await Promise.all([
+        sha256FileStreamHex(dataFile),
+        fs.readFile(hashFile, "utf8").then((s) => s.trim()),
+      ]);
+      sha256Valid = actualHash === storedHash;
     }
 
     slots.push({
@@ -155,26 +219,34 @@ export async function getBackupSlotContent(
   slot: number
 ): Promise<{ slot: number; sha256: string; snapshot: unknown }> {
   if (![1, 2, 3].includes(slot)) {
-    throw new Error("Slot de backup inválido (esperado 1, 2 ou 3).");
+    throw new BackupError(400, "Slot de backup inválido (esperado 1, 2 ou 3).");
   }
   const userDir = path.join(getBackupBaseDir(), `user_${userId}`);
   const dataFile = path.join(userDir, `backup_${slot}.json`);
   const hashFile = path.join(userDir, `backup_${slot}.json.sha256`);
 
   if (!(await fileExists(dataFile))) {
-    throw new Error(`Backup slot #${slot} não encontrado.`);
+    throw new BackupError(404, `Backup slot #${slot} não encontrado.`);
   }
-  const content = await fs.readFile(dataFile, "utf8");
-  const actualHash = sha256Hex(content);
-  if (await fileExists(hashFile)) {
-    const storedHash = (await fs.readFile(hashFile, "utf8")).trim();
-    if (actualHash !== storedHash) {
-      throw new Error(`Checksum SHA-256 inválido no slot #${slot}.`);
-    }
+  if (!(await fileExists(hashFile))) {
+    throw new BackupError(422, `Ficheiro de checksum SHA-256 em falta no slot #${slot}.`);
+  }
+  const [contentBuf, storedHash] = await Promise.all([
+    fs.readFile(dataFile),
+    fs.readFile(hashFile, "utf8").then((s) => s.trim()),
+  ]);
+  const actualHash = sha256BufferHex(contentBuf);
+  if (actualHash !== storedHash) {
+    throw new BackupError(422, `Checksum SHA-256 inválido no slot #${slot}.`);
   }
   return {
     slot,
     sha256: actualHash,
-    snapshot: JSON.parse(content),
+    snapshot: JSON.parse(contentBuf.toString("utf8")),
   };
+}
+
+export async function deleteUserBackups(userId: string): Promise<void> {
+  const userDir = path.join(getBackupBaseDir(), `user_${userId}`);
+  await fs.rm(userDir, { recursive: true, force: true });
 }

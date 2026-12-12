@@ -35,6 +35,14 @@ pub fn deterministic_sync_id(entity_type: &str, natural_key: &str) -> String {
     Uuid::new_v5(&MYSTREAKS_NAMESPACE, input.as_bytes()).to_string()
 }
 
+pub fn zeroize_slice(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // Volatile write prevents dead-store elimination so key material is wiped from RAM
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
 pub fn random_bytes<const N: usize>() -> [u8; N] {
     let mut buf = [0u8; N];
     rand::thread_rng().fill_bytes(&mut buf);
@@ -84,6 +92,8 @@ fn unwrap_key(wrapped_b64: &str, kek: &[u8; 32]) -> Result<[u8; 32], String> {
     }
     let mut dek = [0u8; 32];
     dek.copy_from_slice(&plain);
+    let mut plain_mut = plain;
+    zeroize_slice(&mut plain_mut);
     Ok(dek)
 }
 
@@ -100,14 +110,17 @@ pub fn format_recovery_key(raw: &[u8; 32]) -> String {
 pub fn create_vault(config_path: &Path, master_password: &str) -> Result<([u8; 32], String), String> {
     let dek = random_bytes::<32>();
     let pw_salt = random_bytes::<16>();
-    let pw_kek = derive_kek(master_password, &pw_salt)?;
+    let mut pw_kek = derive_kek(master_password, &pw_salt)?;
     let wrapped_dek_pw_b64 = wrap_key(&dek, &pw_kek)?;
+    zeroize_slice(&mut pw_kek);
 
-    let recovery_raw = random_bytes::<32>();
+    let mut recovery_raw = random_bytes::<32>();
     let recovery_key = format_recovery_key(&recovery_raw);
+    zeroize_slice(&mut recovery_raw);
     let recovery_salt = random_bytes::<16>();
-    let recovery_kek = derive_kek(&recovery_key, &recovery_salt)?;
+    let mut recovery_kek = derive_kek(&recovery_key, &recovery_salt)?;
     let wrapped_dek_recovery_b64 = wrap_key(&dek, &recovery_kek)?;
+    zeroize_slice(&mut recovery_kek);
 
     let cfg = VaultConfig {
         salt_b64: B64.encode(pw_salt),
@@ -131,8 +144,10 @@ pub fn unlock_with_password(config_path: &Path, master_password: &str) -> Result
     let raw = fs::read_to_string(config_path).map_err(|e| format!("Vault config missing: {e}"))?;
     let cfg: VaultConfig = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
     let salt = B64.decode(&cfg.salt_b64).map_err(|e| e.to_string())?;
-    let kek = derive_kek(master_password, &salt)?;
-    let dek = unwrap_key(&cfg.wrapped_dek_pw_b64, &kek)?;
+    let mut kek = derive_kek(master_password, &salt)?;
+    let dek = unwrap_key(&cfg.wrapped_dek_pw_b64, &kek);
+    zeroize_slice(&mut kek);
+    let dek = dek?;
 
     if cfg.auto_unlock_enabled {
         let _ = save_dek_to_keyring(&dek);
@@ -152,12 +167,17 @@ pub fn change_master_password(
     let mut cfg: VaultConfig = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
 
     let old_salt = B64.decode(&cfg.salt_b64).map_err(|e| e.to_string())?;
-    let old_kek = derive_kek(current_password, &old_salt)?;
-    let dek = unwrap_key(&cfg.wrapped_dek_pw_b64, &old_kek)?;
+    let mut old_kek = derive_kek(current_password, &old_salt)?;
+    let dek_res = unwrap_key(&cfg.wrapped_dek_pw_b64, &old_kek);
+    zeroize_slice(&mut old_kek);
+    let mut dek = dek_res?;
 
     let new_salt = random_bytes::<16>();
-    let new_kek = derive_kek(new_password, &new_salt)?;
-    let new_wrapped = wrap_key(&dek, &new_kek)?;
+    let mut new_kek = derive_kek(new_password, &new_salt)?;
+    let new_wrapped = wrap_key(&dek, &new_kek);
+    zeroize_slice(&mut new_kek);
+    zeroize_slice(&mut dek);
+    let new_wrapped = new_wrapped?;
 
     cfg.salt_b64 = B64.encode(new_salt);
     cfg.wrapped_dek_pw_b64 = new_wrapped;
@@ -183,13 +203,17 @@ pub fn recover_vault_with_recovery_key(
     let mut cfg = read_vault_config(config_path)?;
     let normalized_rk = recovery_key.trim().to_uppercase();
     let rec_salt = B64.decode(&cfg.recovery_salt_b64).map_err(|e| e.to_string())?;
-    let rec_kek = derive_kek(&normalized_rk, &rec_salt)?;
-    let dek = unwrap_key(&cfg.wrapped_dek_recovery_b64, &rec_kek)?;
+    let mut rec_kek = derive_kek(&normalized_rk, &rec_salt)?;
+    let dek_res = unwrap_key(&cfg.wrapped_dek_recovery_b64, &rec_kek);
+    zeroize_slice(&mut rec_kek);
+    let dek = dek_res?;
 
     let new_salt = random_bytes::<16>();
-    let new_kek = derive_kek(new_password, &new_salt)?;
+    let mut new_kek = derive_kek(new_password, &new_salt)?;
+    let wrapped_pw = wrap_key(&dek, &new_kek);
+    zeroize_slice(&mut new_kek);
     cfg.salt_b64 = B64.encode(new_salt);
-    cfg.wrapped_dek_pw_b64 = wrap_key(&dek, &new_kek)?;
+    cfg.wrapped_dek_pw_b64 = wrapped_pw?;
 
     let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
     fs::write(config_path, json).map_err(|e| format!("Failed to write vault config: {e}"))?;
@@ -212,23 +236,29 @@ pub fn restore_vault_from_bundle(
         let rec_salt = B64
             .decode(&bundle.recovery_salt_b64)
             .map_err(|e| e.to_string())?;
-        let rec_kek = derive_kek(&normalized_rk, &rec_salt)?;
-        let dek = unwrap_key(&bundle.wrapped_dek_recovery_b64, &rec_kek)?;
+        let mut rec_kek = derive_kek(&normalized_rk, &rec_salt)?;
+        let dek_res = unwrap_key(&bundle.wrapped_dek_recovery_b64, &rec_kek);
+        zeroize_slice(&mut rec_kek);
+        let dek = dek_res?;
 
         if let Some(pw) = new_password {
             if pw.len() < 8 {
                 return Err("A nova Master Password deve ter pelo menos 8 caracteres.".into());
             }
             let new_salt = random_bytes::<16>();
-            let new_kek = derive_kek(pw, &new_salt)?;
+            let mut new_kek = derive_kek(pw, &new_salt)?;
+            let wrapped = wrap_key(&dek, &new_kek);
+            zeroize_slice(&mut new_kek);
             bundle.salt_b64 = B64.encode(new_salt);
-            bundle.wrapped_dek_pw_b64 = wrap_key(&dek, &new_kek)?;
+            bundle.wrapped_dek_pw_b64 = wrapped?;
         }
         dek
     } else {
         let salt = B64.decode(&bundle.salt_b64).map_err(|e| e.to_string())?;
-        let kek = derive_kek(secret, &salt)?;
-        unwrap_key(&bundle.wrapped_dek_pw_b64, &kek)?
+        let mut kek = derive_kek(secret, &salt)?;
+        let dek_res = unwrap_key(&bundle.wrapped_dek_pw_b64, &kek);
+        zeroize_slice(&mut kek);
+        dek_res?
     };
 
     if let Some(parent) = config_path.parent() {
