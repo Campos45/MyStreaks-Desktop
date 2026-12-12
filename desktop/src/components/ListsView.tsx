@@ -22,12 +22,15 @@ import {
   Heading2,
   Undo2,
   Redo2,
+  ArrowUp,
+  ArrowDown,
   RotateCcw,
   X,
 } from "lucide-react";
 import { TRANSLATIONS, type LangCode } from "../i18n";
 import type { ListDto, TagDto } from "../types";
 import { getTagColor } from "../utils/tags";
+import { swapSyncIdOrder } from "../utils/reorder";
 import { useUndoToast } from "../hooks/useUndoToast";
 
 const NOTE_COLORS = [
@@ -204,6 +207,25 @@ export default function ListsView({
       return true;
     });
   }, [lists, filterTag, searchQuery]);
+
+  const isUnfiltered = !filterTag && !searchQuery.trim();
+  const handleMoveList = async (index: number, direction: -1 | 1) => {
+    const nextOrder = swapSyncIdOrder(
+      filteredLists.map((l) => l.sync_id),
+      index,
+      direction
+    );
+    if (!nextOrder) return;
+    try {
+      await invoke("reorder_entities", {
+        entityType: "list",
+        orderedSyncIds: nextOrder,
+      });
+      await loadLists();
+    } catch (err) {
+      setErrorMsg(String(err));
+    }
+  };
   const isEditorOpen = isNew || editing !== null;
   const editorLight = isLightHex(bgColor);
 
@@ -275,9 +297,19 @@ export default function ListsView({
         </div>
       ) : (
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-          {filteredLists.map((item) => {
+          {filteredLists.map((item, idx) => {
             const bg = item.background_color || "#1e293b";
             const light = isLightHex(bg);
+            const canMoveUp =
+              isUnfiltered &&
+              idx > 0 &&
+              filteredLists[idx - 1].is_archived === item.is_archived &&
+              filteredLists[idx - 1].is_pinned === item.is_pinned;
+            const canMoveDown =
+              isUnfiltered &&
+              idx < filteredLists.length - 1 &&
+              filteredLists[idx + 1].is_archived === item.is_archived &&
+              filteredLists[idx + 1].is_pinned === item.is_pinned;
             return (
               <div
                 key={item.sync_id}
@@ -292,9 +324,37 @@ export default function ListsView({
                     <h3 className="font-semibold text-base line-clamp-1">
                       {item.name}
                     </h3>
-                    {item.is_pinned && !item.is_archived && (
-                      <Pin className="w-4 h-4 shrink-0 text-amber-400 fill-amber-400" />
-                    )}
+                    <div className="flex items-center gap-0.5 shrink-0">
+                      {canMoveUp && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleMoveList(idx, -1);
+                          }}
+                          title={t.moveUp}
+                          className="p-1 rounded opacity-60 hover:opacity-100"
+                        >
+                          <ArrowUp className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                      {canMoveDown && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleMoveList(idx, 1);
+                          }}
+                          title={t.moveDown}
+                          className="p-1 rounded opacity-60 hover:opacity-100"
+                        >
+                          <ArrowDown className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                      {item.is_pinned && !item.is_archived && (
+                        <Pin className="w-4 h-4 shrink-0 text-amber-400 fill-amber-400" />
+                      )}
+                    </div>
                   </div>
                   <div
                     className={`text-xs line-clamp-6 prose prose-sm max-w-none ${

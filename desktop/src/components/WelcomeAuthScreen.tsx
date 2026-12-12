@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
@@ -13,21 +13,39 @@ import {
   WifiOff,
   X,
 } from "lucide-react";
-import type { BootstrapAuthDto, ImportSummary, SyncConfigDto, VaultStatus } from "../types";
+import { TRANSLATIONS, type LangCode } from "../i18n";
+import type {
+  BootstrapAuthDto,
+  ImportSummary,
+  PublicAuthConfig,
+  SyncConfigDto,
+  VaultStatus,
+} from "../types";
 
 type SetupResponse = {
   recovery_key: string;
 };
 
+function isNonLocalPlainHttp(url: string): boolean {
+  const clean = url.trim().toLowerCase();
+  return (
+    clean.startsWith("http://") &&
+    !/^http:\/\/(localhost|127\.0\.0\.1|\[::1\])(:|\/|$)/.test(clean)
+  );
+}
+
 export default function WelcomeAuthScreen({
   status,
+  lang = "pt",
   onFinishedOffline,
   onAuthenticatedComplete,
 }: {
   status: VaultStatus;
+  lang?: LangCode;
   onFinishedOffline: () => Promise<void>;
   onAuthenticatedComplete: (hasKeyConflict: boolean) => Promise<void>;
 }) {
+  const t = TRANSLATIONS[lang];
   const [serverUrl, setServerUrl] = useState(
     () =>
       status.server_url ||
@@ -63,6 +81,33 @@ export default function WelcomeAuthScreen({
 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [localRegistrationEnabled, setLocalRegistrationEnabled] = useState<boolean | null>(null);
+
+  useEffect(() => {
+    const trimmed = serverUrl.trim();
+    if (!trimmed) {
+      setLocalRegistrationEnabled(null);
+      return;
+    }
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      invoke<PublicAuthConfig>("get_public_auth_config", { serverUrl: trimmed })
+        .then((cfg) => {
+          if (cancelled) return;
+          setLocalRegistrationEnabled(cfg.localRegistrationEnabled);
+          if (!cfg.localRegistrationEnabled) {
+            setLocalIsRegister(false);
+          }
+        })
+        .catch(() => {
+          if (!cancelled) setLocalRegistrationEnabled(null);
+        });
+    }, 350);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [serverUrl]);
 
   const pickBackupJson = async () => {
     setError(null);
@@ -90,7 +135,7 @@ export default function WelcomeAuthScreen({
 
   const cleanUrl = serverUrl.trim();
   const isHttps = cleanUrl.toLowerCase().startsWith("https://");
-  const isPlainHttp = cleanUrl.toLowerCase().startsWith("http://");
+  const isPlainHttp = isNonLocalPlainHttp(cleanUrl);
 
   const getDeviceName = () => `MyStreaks Desktop (${navigator.platform || "PC"})`;
 
@@ -714,18 +759,26 @@ export default function WelcomeAuthScreen({
               >
                 Entrar
               </button>
-              <button
-                type="button"
-                onClick={() => setLocalIsRegister(true)}
-                className={`flex-1 py-1.5 rounded-lg border transition ${
-                  localIsRegister
-                    ? "border-indigo-500/60 bg-indigo-500/15 text-indigo-200 font-medium"
-                    : "border-slate-800 text-slate-400 hover:text-white"
-                }`}
-              >
-                Criar Conta Local
-              </button>
+              {localRegistrationEnabled !== false && (
+                <button
+                  type="button"
+                  onClick={() => setLocalIsRegister(true)}
+                  className={`flex-1 py-1.5 rounded-lg border transition ${
+                    localIsRegister
+                      ? "border-indigo-500/60 bg-indigo-500/15 text-indigo-200 font-medium"
+                      : "border-slate-800 text-slate-400 hover:text-white"
+                  }`}
+                >
+                  Criar Conta Local
+                </button>
+              )}
             </div>
+
+            {localRegistrationEnabled === false && (
+              <div className="rounded-xl bg-amber-500/10 border border-amber-500/30 p-2.5 text-[11px] text-amber-300">
+                {t.localRegDisabledNotice}
+              </div>
+            )}
 
             <input
               value={serverUrl}
@@ -734,6 +787,12 @@ export default function WelcomeAuthScreen({
               className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3.5 py-2.5 text-xs text-white"
               required
             />
+            {isPlainHttp && (
+              <p className="text-[11px] text-amber-400 flex items-center gap-1.5">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                Ligação HTTP sem TLS — recomendada apenas dentro da tua rede VPN Tailscale.
+              </p>
+            )}
             <input
               value={username}
               onChange={(e) => setUsername(e.target.value)}

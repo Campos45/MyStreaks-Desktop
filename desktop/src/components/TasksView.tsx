@@ -7,6 +7,8 @@ import {
   Trash2,
   ChevronDown,
   ChevronRight,
+  ArrowUp,
+  ArrowDown,
   X,
   Pencil,
   Search,
@@ -15,6 +17,7 @@ import {
 import { DATE_LOCALES, TRANSLATIONS, type LangCode } from "../i18n";
 import type { TagDto, TaskDto } from "../types";
 import { getTagColor } from "../utils/tags";
+import { swapSyncIdOrder } from "../utils/reorder";
 import { useUndoToast } from "../hooks/useUndoToast";
 
 const PRIORITY_BADGE: Record<number, { label: string; cls: string }> = {
@@ -46,6 +49,7 @@ export default function TasksView({
   const t = TRANSLATIONS[lang];
   const [tasks, setTasks] = useState<TaskDto[]>([]);
   const [showArchived, setShowArchived] = useState(false);
+  const [includeRecurring, setIncludeRecurring] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [filterTag, setFilterTag] = useState("");
   const [filterPriority, setFilterPriority] = useState<number>(0);
@@ -59,6 +63,8 @@ export default function TasksView({
   const [tag, setTag] = useState("");
   const [notes, setNotes] = useState("");
   const [dueDateStr, setDueDateStr] = useState("");
+  const [endDateStr, setEndDateStr] = useState("");
+  const [reminderMinsStr, setReminderMinsStr] = useState("");
   const [subtasksText, setSubtasksText] = useState("");
   const [editSubtasks, setEditSubtasks] = useState<
     { sync_id: string | null; name: string; is_completed: boolean }[]
@@ -74,6 +80,7 @@ export default function TasksView({
     try {
       const data = await invoke<TaskDto[]>("get_tasks", {
         includeArchived: showArchived,
+        includeRecurring,
       });
       setTasks(data);
     } catch (err) {
@@ -83,7 +90,7 @@ export default function TasksView({
 
   useEffect(() => {
     loadTasks();
-  }, [showArchived, syncVersion]);
+  }, [showArchived, includeRecurring, syncVersion]);
 
   const openCreateModal = () => {
     setEditingTask(null);
@@ -92,6 +99,8 @@ export default function TasksView({
     setTag("");
     setNotes("");
     setDueDateStr("");
+    setEndDateStr("");
+    setReminderMinsStr("");
     setSubtasksText("");
     setEditSubtasks([]);
     setShowModal(true);
@@ -104,6 +113,12 @@ export default function TasksView({
     setTag(task.tag ?? "");
     setNotes(task.notes ?? "");
     setDueDateStr(toDateTimeLocal(task.due_date));
+    setEndDateStr(toDateTimeLocal(task.end_date));
+    setReminderMinsStr(
+      task.reminder_minutes_before !== null && task.reminder_minutes_before !== undefined
+        ? String(task.reminder_minutes_before)
+        : ""
+    );
     setEditSubtasks(
       task.subtasks.map((s) => ({
         sync_id: s.sync_id,
@@ -119,6 +134,13 @@ export default function TasksView({
     e.preventDefault();
     if (!name.trim()) return;
     const dueMs = dueDateStr ? new Date(dueDateStr).getTime() : null;
+    const endMs = endDateStr ? new Date(endDateStr).getTime() : null;
+    if (dueMs !== null && endMs !== null && endMs < dueMs) {
+      setErrorMsg("A data/hora de fim não pode ser anterior ao início.");
+      return;
+    }
+    const parsedReminder =
+      reminderMinsStr.trim() === "" ? null : Math.max(0, Number(reminderMinsStr));
 
     if (editingTask) {
       await invoke("update_task", {
@@ -129,8 +151,8 @@ export default function TasksView({
           tag: tag.trim() || null,
           notes: notes.trim() || null,
           due_date: dueMs,
-          end_date: editingTask.end_date,
-          reminder_minutes_before: editingTask.reminder_minutes_before,
+          end_date: endMs,
+          reminder_minutes_before: parsedReminder,
           subtasks: editSubtasks.filter((s) => s.name.trim().length > 0),
         },
       });
@@ -147,6 +169,8 @@ export default function TasksView({
           tag: tag.trim() || null,
           notes: notes.trim() || null,
           due_date: dueMs,
+          end_date: endMs,
+          reminder_minutes_before: parsedReminder,
           subtasks,
         },
       });
@@ -290,9 +314,36 @@ export default function TasksView({
     [filteredTasks]
   );
 
-  const renderTask = (task: TaskDto) => {
+  const isUnfiltered = !searchQuery.trim() && !filterTag && filterPriority === 0;
+
+  const handleMoveTask = async (
+    group: TaskDto[],
+    index: number,
+    direction: -1 | 1
+  ) => {
+    const nextOrder = swapSyncIdOrder(
+      group.map((tk) => tk.sync_id),
+      index,
+      direction
+    );
+    if (!nextOrder) return;
+    try {
+      await invoke("reorder_entities", {
+        entityType: "task",
+        orderedSyncIds: nextOrder,
+      });
+      await loadTasks();
+    } catch (err) {
+      setErrorMsg(String(err));
+    }
+  };
+
+  const renderTask = (task: TaskDto, idx: number, group: TaskDto[]) => {
     const isExpanded = !!expanded[task.sync_id];
     const badge = PRIORITY_BADGE[task.priority] || PRIORITY_BADGE[3];
+    const canMoveUp = isUnfiltered && idx > 0 && group[idx - 1].priority === task.priority;
+    const canMoveDown =
+      isUnfiltered && idx < group.length - 1 && group[idx + 1].priority === task.priority;
     const hasDetails = Boolean(
       task.notes || task.subtasks.length > 0 || task.completion_note
     );
@@ -362,6 +413,24 @@ export default function TasksView({
           </div>
 
           <div className="flex items-center gap-1">
+            {canMoveUp && (
+              <button
+                onClick={() => handleMoveTask(group, idx, -1)}
+                title={t.moveUp}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800"
+              >
+                <ArrowUp className="w-3.5 h-3.5" />
+              </button>
+            )}
+            {canMoveDown && (
+              <button
+                onClick={() => handleMoveTask(group, idx, 1)}
+                title={t.moveDown}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800"
+              >
+                <ArrowDown className="w-3.5 h-3.5" />
+              </button>
+            )}
             {hasDetails && (
               <button
                 onClick={() =>
@@ -444,7 +513,16 @@ export default function TasksView({
             {pending.length} pendentes • {completed.length} concluídas
           </p>
         </div>
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-3">
+          <label className="flex items-center gap-2 text-xs text-slate-400 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={includeRecurring}
+              onChange={(e) => setIncludeRecurring(e.target.checked)}
+              className="rounded border-slate-700 bg-slate-900"
+            />
+            {t.includeRecurring}
+          </label>
           <label className="flex items-center gap-2 text-xs text-slate-400 cursor-pointer">
             <input
               type="checkbox"
@@ -516,13 +594,15 @@ export default function TasksView({
         </div>
       ) : (
         <div className="space-y-6">
-          <div className="space-y-2.5">{pending.map(renderTask)}</div>
+          <div className="space-y-2.5">
+            {pending.map((tk, idx) => renderTask(tk, idx, pending))}
+          </div>
           {completed.length > 0 && (
             <div className="space-y-2.5">
               <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500">
                 Concluídas ({completed.length})
               </h3>
-              {completed.map(renderTask)}
+              {completed.map((tk, idx) => renderTask(tk, idx, completed))}
             </div>
           )}
         </div>
@@ -638,15 +718,43 @@ export default function TasksView({
               </div>
             </div>
 
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs text-slate-300 mb-1">
+                  Data & Hora limite (opcional)
+                </label>
+                <input
+                  type="datetime-local"
+                  value={dueDateStr}
+                  onChange={(e) => setDueDateStr(e.target.value)}
+                  className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-xs text-white"
+                />
+              </div>
+              <div>
+                <label className="block text-xs text-slate-300 mb-1">
+                  {t.endDateOptional}
+                </label>
+                <input
+                  type="datetime-local"
+                  value={endDateStr}
+                  onChange={(e) => setEndDateStr(e.target.value)}
+                  className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-xs text-white"
+                />
+              </div>
+            </div>
+
             <div>
               <label className="block text-xs text-slate-300 mb-1">
-                Data & Hora limite (opcional)
+                {t.reminderMinutes}
               </label>
               <input
-                type="datetime-local"
-                value={dueDateStr}
-                onChange={(e) => setDueDateStr(e.target.value)}
-                className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-sm text-white"
+                type="number"
+                min={0}
+                max={1440}
+                value={reminderMinsStr}
+                onChange={(e) => setReminderMinsStr(e.target.value)}
+                placeholder="Ex: 15 (vazio = sem aviso)"
+                className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-xs text-white"
               />
             </div>
 

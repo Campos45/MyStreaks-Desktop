@@ -23,15 +23,17 @@ pub fn run() {
         ))
         .setup(|app| {
             let app_dir = commands::init_app_dir(app.handle())?;
+            let initial_lang = commands::load_saved_language(&app_dir);
             app.manage(AppState {
                 db: Mutex::new(None),
                 dek: Mutex::new(None),
                 sync_lock: Mutex::new(()),
                 pending_auth: Mutex::new(None),
                 pause_auto_sync: Mutex::new(false),
+                language: Mutex::new(initial_lang.clone()),
                 app_dir,
             });
-            tray::setup_tray(app.handle())?;
+            tray::setup_tray(app.handle(), &initial_lang)?;
             if std::env::args().any(|arg| arg == "--minimized") {
                 if let Some(window) = app.get_webview_window("main") {
                     let _ = window.hide();
@@ -119,6 +121,8 @@ pub fn run() {
             commands::restore_server_backup_slot,
             commands::get_app_logs,
             commands::get_medals,
+            commands::reorder_entities,
+            commands::set_app_language,
         ])
         .run(tauri::generate_context!())
         .expect("error while running MyStreaks Desktop");

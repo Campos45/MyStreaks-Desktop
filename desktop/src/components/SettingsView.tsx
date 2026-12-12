@@ -37,6 +37,7 @@ import type {
   ImportSummary,
   LocalCheckpointDto,
   MedalDto,
+  PublicAuthConfig,
   SyncConfigDto,
   SyncResultDto,
   TagDto,
@@ -108,6 +109,10 @@ export default function SettingsView({
   const [logs, setLogs] = useState<AppLogDto[] | null>(null);
   const [devices, setDevices] = useState<DeviceDto[] | null>(null);
   const [trashItems, setTrashItems] = useState<TrashItemDto[] | null>(null);
+  const [localRegistrationEnabled, setLocalRegistrationEnabled] = useState<boolean | null>(null);
+  const [showDeleteAccountModal, setShowDeleteAccountModal] = useState(false);
+  const [confirmDeleteAccountChecked, setConfirmDeleteAccountChecked] = useState(false);
+  const [deletingAccount, setDeletingAccount] = useState(false);
 
   // Tag modal state
   const [showTagModal, setShowTagModal] = useState(false);
@@ -250,6 +255,25 @@ export default function SettingsView({
     setSyncMsg("Sessão desligada.");
     await loadSyncState();
     await onSessionChanged();
+  };
+
+  const handleDeleteServerAccount = async () => {
+    if (!confirmDeleteAccountChecked) return;
+    setDeletingAccount(true);
+    setSyncError(null);
+    try {
+      await invoke("delete_server_account");
+      setShowDeleteAccountModal(false);
+      setConfirmDeleteAccountChecked(false);
+      setSyncMsg("Conta no servidor eliminada permanentemente.");
+      await loadSyncState();
+      await onSessionChanged();
+    } catch (err) {
+      setSyncError(String(err));
+      setShowDeleteAccountModal(false);
+    } finally {
+      setDeletingAccount(false);
+    }
   };
 
   const handleReturnToLogin = async () => {
@@ -485,7 +509,36 @@ export default function SettingsView({
     }
   };
 
-  const isPlainHttp = serverUrl.trim().toLowerCase().startsWith("http://");
+  useEffect(() => {
+    const trimmed = serverUrl.trim();
+    if (!trimmed || syncCfg?.is_authenticated) {
+      setLocalRegistrationEnabled(null);
+      return;
+    }
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      invoke<PublicAuthConfig>("get_public_auth_config", { serverUrl: trimmed })
+        .then((cfg) => {
+          if (cancelled) return;
+          setLocalRegistrationEnabled(cfg.localRegistrationEnabled);
+          if (!cfg.localRegistrationEnabled) {
+            setLocalIsRegister(false);
+          }
+        })
+        .catch(() => {
+          if (!cancelled) setLocalRegistrationEnabled(null);
+        });
+    }, 350);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [serverUrl, syncCfg?.is_authenticated]);
+
+  const cleanServerUrl = serverUrl.trim().toLowerCase();
+  const isPlainHttp =
+    cleanServerUrl.startsWith("http://") &&
+    !/^http:\/\/(localhost|127\.0\.0\.1|\[::1\])(:|\/|$)/.test(cleanServerUrl);
 
   return (
     <div className="space-y-6 max-w-2xl">
@@ -816,18 +869,25 @@ export default function SettingsView({
                     >
                       Já tenho conta
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => setLocalIsRegister(true)}
-                      className={`px-3 py-1 rounded-lg border ${
-                        localIsRegister
-                          ? "border-indigo-500/60 bg-indigo-500/15 text-indigo-200"
-                          : "border-slate-800 text-slate-400"
-                      }`}
-                    >
-                      Criar conta no servidor
-                    </button>
+                    {localRegistrationEnabled !== false && (
+                      <button
+                        type="button"
+                        onClick={() => setLocalIsRegister(true)}
+                        className={`px-3 py-1 rounded-lg border ${
+                          localIsRegister
+                            ? "border-indigo-500/60 bg-indigo-500/15 text-indigo-200"
+                            : "border-slate-800 text-slate-400"
+                        }`}
+                      >
+                        Criar conta no servidor
+                      </button>
+                    )}
                   </div>
+                  {localRegistrationEnabled === false && (
+                    <div className="rounded-xl bg-amber-500/10 border border-amber-500/30 p-2 text-[11px] text-amber-300">
+                      {t.localRegDisabledNotice}
+                    </div>
+                  )}
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                     <input
                       value={localUsername}
@@ -917,6 +977,17 @@ export default function SettingsView({
               >
                 <LogOut className="w-3.5 h-3.5 shrink-0" />
                 <span className="truncate">Terminar Sessão (Logout)</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setConfirmDeleteAccountChecked(false);
+                  setShowDeleteAccountModal(true);
+                }}
+                className="sm:col-span-2 flex items-center justify-center gap-2 rounded-xl border border-red-500/30 bg-red-950/30 hover:bg-red-900/40 px-3.5 py-2.5 text-xs font-medium text-red-300 transition"
+              >
+                <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">{t.deleteAccount}</span>
               </button>
             </div>
 
@@ -1423,6 +1494,55 @@ export default function SettingsView({
                   </div>
                 ))
               )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {showDeleteAccountModal && (
+        <div className="fixed inset-0 bg-black/75 flex items-center justify-center p-4 z-50">
+          <div className="max-w-md w-full rounded-2xl border border-red-500/40 bg-slate-900 p-6 shadow-2xl space-y-4">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2 text-red-400 font-semibold">
+                <AlertTriangle className="w-5 h-5" />
+                <h3>{t.deleteAccount}</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowDeleteAccountModal(false)}
+                className="text-slate-400 hover:text-white"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <p className="text-xs text-slate-300 leading-relaxed">
+              {t.deleteAccountConfirm}
+            </p>
+            <label className="flex items-start gap-2 text-xs text-slate-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={confirmDeleteAccountChecked}
+                onChange={(e) => setConfirmDeleteAccountChecked(e.target.checked)}
+                className="mt-0.5 rounded border-slate-700 bg-slate-950"
+              />
+              <span>Confirmo que pretendo eliminar permanentemente a minha conta no servidor.</span>
+            </label>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setShowDeleteAccountModal(false)}
+                className="px-4 py-2 rounded-xl text-xs text-slate-400 hover:text-white"
+              >
+                {t.cancel}
+              </button>
+              <button
+                type="button"
+                disabled={!confirmDeleteAccountChecked || deletingAccount}
+                onClick={handleDeleteServerAccount}
+                className="px-4 py-2 rounded-xl bg-red-600 hover:bg-red-500 disabled:opacity-40 text-xs font-semibold text-white"
+              >
+                {deletingAccount ? "..." : t.deleteAccount}
+              </button>
             </div>
           </div>
         </div>

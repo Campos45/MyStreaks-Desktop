@@ -1,13 +1,42 @@
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Manager, WindowEvent,
+    AppHandle, Manager, WindowEvent, Wry,
 };
 
-pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
-    let show_item = MenuItem::with_id(app, "show", "Abrir MyStreaks", true, None::<&str>)?;
-    let quit_item = MenuItem::with_id(app, "quit", "Sair", true, None::<&str>)?;
+pub struct TrayMenuState {
+    pub show_item: MenuItem<Wry>,
+    pub quit_item: MenuItem<Wry>,
+}
+
+fn tray_labels(lang: &str) -> (&'static str, &'static str) {
+    match lang {
+        "en" => ("Open MyStreaks", "Quit"),
+        "es" => ("Abrir MyStreaks", "Salir"),
+        "it" => ("Apri MyStreaks", "Esci"),
+        "de" => ("MyStreaks öffnen", "Beenden"),
+        "tr" => ("MyStreaks'i Aç", "Çıkış"),
+        _ => ("Abrir MyStreaks", "Sair"),
+    }
+}
+
+pub fn update_tray_language(app: &AppHandle, lang: &str) {
+    if let Some(tray_state) = app.try_state::<TrayMenuState>() {
+        let (show_label, quit_label) = tray_labels(lang);
+        let _ = tray_state.show_item.set_text(show_label);
+        let _ = tray_state.quit_item.set_text(quit_label);
+    }
+}
+
+pub fn setup_tray(app: &AppHandle, lang: &str) -> tauri::Result<()> {
+    let (show_label, quit_label) = tray_labels(lang);
+    let show_item = MenuItem::with_id(app, "show", show_label, true, None::<&str>)?;
+    let quit_item = MenuItem::with_id(app, "quit", quit_label, true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&show_item, &quit_item])?;
+    app.manage(TrayMenuState {
+        show_item,
+        quit_item,
+    });
 
     let mut builder = TrayIconBuilder::new()
         .menu(&menu)

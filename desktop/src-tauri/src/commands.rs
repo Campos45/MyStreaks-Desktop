@@ -21,6 +21,7 @@ pub struct AppState {
     pub sync_lock: Mutex<()>,
     pub pending_auth: Mutex<Option<PendingAuthSession>>,
     pub pause_auto_sync: Mutex<bool>,
+    pub language: Mutex<String>,
     pub app_dir: PathBuf,
 }
 
@@ -183,6 +184,10 @@ pub struct CreateWeekActivityInput {
     pub notes: Option<String>,
     pub reminder_minutes_before: Option<i32>,
     pub recurrence_id: Option<String>,
+    #[serde(default)]
+    pub priority: Option<i32>,
+    #[serde(default)]
+    pub tag: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -236,7 +241,7 @@ pub struct UpsertListInput {
     pub is_archived: bool,
 }
 
-fn vault_config_path(app_dir: &Path) -> PathBuf {
+pub(crate) fn vault_config_path(app_dir: &Path) -> PathBuf {
     app_dir.join("vault.json")
 }
 
@@ -248,16 +253,45 @@ fn welcome_done_path(app_dir: &Path) -> PathBuf {
     app_dir.join("welcome_done")
 }
 
+fn force_welcome_path(app_dir: &Path) -> PathBuf {
+    app_dir.join("force_welcome")
+}
+
+fn pending_logout_path(app_dir: &Path) -> PathBuf {
+    app_dir.join("pending_logout")
+}
+
+fn language_path(app_dir: &Path) -> PathBuf {
+    app_dir.join("language.txt")
+}
+
+pub fn load_saved_language(app_dir: &Path) -> String {
+    let raw = std::fs::read_to_string(language_path(app_dir))
+        .unwrap_or_else(|_| "pt".into())
+        .trim()
+        .to_lowercase();
+    match raw.as_str() {
+        "pt" | "en" | "es" | "it" | "de" | "tr" => raw,
+        _ => "pt".to_string(),
+    }
+}
+
 fn mark_welcome_done(app_dir: &Path) -> Result<(), String> {
     std::fs::create_dir_all(app_dir).map_err(|e| e.to_string())?;
+    let force_p = force_welcome_path(app_dir);
+    if force_p.exists() {
+        let _ = std::fs::remove_file(force_p);
+    }
     std::fs::write(welcome_done_path(app_dir), "1").map_err(|e| e.to_string())
 }
 
 fn clear_welcome_done(app_dir: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(app_dir).map_err(|e| e.to_string())?;
     let p = welcome_done_path(app_dir);
     if p.exists() {
         std::fs::remove_file(p).map_err(|e| e.to_string())?;
     }
+    std::fs::write(force_welcome_path(app_dir), "1").map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -381,11 +415,12 @@ pub fn get_vault_status(state: State<'_, AppState>) -> Result<VaultStatus, Strin
         (false, None, read_last_server_url(&state.app_dir))
     };
 
-    if is_authenticated && !welcome_done_path(&state.app_dir).exists() {
+    let force_welcome = force_welcome_path(&state.app_dir).exists();
+    if is_authenticated && !force_welcome && !welcome_done_path(&state.app_dir).exists() {
         let _ = mark_welcome_done(&state.app_dir);
     }
 
-    let needs_welcome = !welcome_done_path(&state.app_dir).exists() && !is_authenticated;
+    let needs_welcome = force_welcome || (!welcome_done_path(&state.app_dir).exists() && !is_authenticated);
 
     Ok(VaultStatus {
         is_initialized,
@@ -453,11 +488,33 @@ pub fn setup_vault(state: State<'_, AppState>, password: String) -> Result<Setup
     Ok(SetupResponse { recovery_key })
 }
 
+fn apply_pending_logout_if_needed(app_dir: &Path, conn: &Connection) {
+    let p = pending_logout_path(app_dir);
+    if p.exists() {
+        let _ = sync_client::logout_sync(conn);
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+fn clear_pending_logout(app_dir: &Path) {
+    let p = pending_logout_path(app_dir);
+    if p.exists() {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+fn upload_key_bundle_or_queue(conn: &Connection, cfg_path: &Path) {
+    if sync_client::upload_key_bundle(conn, cfg_path).is_err() {
+        let _ = sync_client::mark_pending_key_bundle_upload(conn, true);
+    }
+}
+
 #[tauri::command]
 pub fn unlock_vault(state: State<'_, AppState>, password: String) -> Result<(), String> {
     let cfg_path = vault_config_path(&state.app_dir);
     let dek = crypto::unlock_with_password(&cfg_path, &password)?;
     let conn = db::open_encrypted_db(&db_file_path(&state.app_dir), &dek)?;
+    apply_pending_logout_if_needed(&state.app_dir, &conn);
 
     let mut db_guard = state.db.lock().map_err(|e| e.to_string())?;
     *db_guard = Some(conn);
@@ -493,7 +550,7 @@ pub fn change_master_password(
     crypto::change_master_password(&cfg_path, &current_password, &new_password)?;
     if let Ok(db_guard) = state.db.lock() {
         if let Some(conn) = db_guard.as_ref() {
-            let _ = sync_client::upload_key_bundle(conn, &cfg_path);
+            upload_key_bundle_or_queue(conn, &cfg_path);
         }
     }
     Ok(())
@@ -508,8 +565,9 @@ pub fn recover_local_vault(
     let cfg_path = vault_config_path(&state.app_dir);
     let dek = crypto::recover_vault_with_recovery_key(&cfg_path, &recovery_key, &new_password)?;
     let conn = db::open_encrypted_db(&db_file_path(&state.app_dir), &dek)?;
+    apply_pending_logout_if_needed(&state.app_dir, &conn);
 
-    let _ = sync_client::upload_key_bundle(&conn, &cfg_path);
+    upload_key_bundle_or_queue(&conn, &cfg_path);
 
     let mut db_guard = state.db.lock().map_err(|e| e.to_string())?;
     *db_guard = Some(conn);
@@ -595,7 +653,7 @@ pub async fn restore_from_server_bundle(
     sync_client::save_restored_session(&conn, &server_url, &resolved_cid, &auth, "google", &device_name)?;
 
     if use_recovery_key && new_password.is_some() {
-        let _ = sync_client::upload_key_bundle(&conn, &cfg_path);
+        upload_key_bundle_or_queue(&conn, &cfg_path);
     }
 
     // Pull all E2EE records from server immediately
@@ -1033,18 +1091,32 @@ pub fn delete_streak(app: AppHandle, state: State<'_, AppState>, sync_id: String
 }
 
 #[tauri::command]
-pub fn get_tasks(state: State<'_, AppState>, include_archived: bool) -> Result<Vec<TaskDto>, String> {
+pub fn get_tasks(
+    state: State<'_, AppState>,
+    include_archived: bool,
+    include_recurring: Option<bool>,
+) -> Result<Vec<TaskDto>, String> {
     let db_guard = state.db.lock().map_err(|e| e.to_string())?;
     let conn = db_guard.as_ref().ok_or("Cofre bloqueado.")?;
+    let show_recurring = include_recurring.unwrap_or(false);
 
-    let sql = if include_archived {
-        "SELECT sync_id, name, is_completed, completion_date, priority, tag, notes, due_date, end_date, reminder_minutes_before, recurrence_id, is_archived, completion_note
-         FROM tasks WHERE deleted_at IS NULL AND recurrence_id IS NULL
-         ORDER BY is_archived ASC, is_completed ASC, priority DESC, order_index ASC, id DESC"
-    } else {
-        "SELECT sync_id, name, is_completed, completion_date, priority, tag, notes, due_date, end_date, reminder_minutes_before, recurrence_id, is_archived, completion_note
-         FROM tasks WHERE deleted_at IS NULL AND is_archived = 0 AND recurrence_id IS NULL
-         ORDER BY is_completed ASC, priority DESC, order_index ASC, id DESC"
+    let sql = match (include_archived, show_recurring) {
+        (true, true) =>
+            "SELECT sync_id, name, is_completed, completion_date, priority, tag, notes, due_date, end_date, reminder_minutes_before, recurrence_id, is_archived, completion_note
+             FROM tasks WHERE deleted_at IS NULL
+             ORDER BY is_archived ASC, is_completed ASC, priority DESC, order_index ASC, id DESC",
+        (true, false) =>
+            "SELECT sync_id, name, is_completed, completion_date, priority, tag, notes, due_date, end_date, reminder_minutes_before, recurrence_id, is_archived, completion_note
+             FROM tasks WHERE deleted_at IS NULL AND recurrence_id IS NULL
+             ORDER BY is_archived ASC, is_completed ASC, priority DESC, order_index ASC, id DESC",
+        (false, true) =>
+            "SELECT sync_id, name, is_completed, completion_date, priority, tag, notes, due_date, end_date, reminder_minutes_before, recurrence_id, is_archived, completion_note
+             FROM tasks WHERE deleted_at IS NULL AND is_archived = 0
+             ORDER BY is_completed ASC, priority DESC, order_index ASC, id DESC",
+        (false, false) =>
+            "SELECT sync_id, name, is_completed, completion_date, priority, tag, notes, due_date, end_date, reminder_minutes_before, recurrence_id, is_archived, completion_note
+             FROM tasks WHERE deleted_at IS NULL AND is_archived = 0 AND recurrence_id IS NULL
+             ORDER BY is_completed ASC, priority DESC, order_index ASC, id DESC",
     };
 
     let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
@@ -1520,11 +1592,13 @@ pub fn create_week_activities(
             continue;
         }
         tx.execute(
-            "INSERT INTO tasks (sync_id, name, priority, notes, due_date, end_date, reminder_minutes_before, recurrence_id, updated_at, is_dirty)
-             VALUES (?1, ?2, 3, ?3, ?4, ?5, ?6, ?7, ?8, 1)",
+            "INSERT INTO tasks (sync_id, name, priority, tag, notes, due_date, end_date, reminder_minutes_before, recurrence_id, updated_at, is_dirty)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1)",
             params![
                 Uuid::new_v4().to_string(),
                 name,
+                item.priority.unwrap_or(3).clamp(1, 5),
+                item.tag.filter(|t| !t.trim().is_empty()),
                 item.notes.filter(|n| !n.trim().is_empty()),
                 item.due_date,
                 item.end_date,
@@ -2089,7 +2163,7 @@ pub fn complete_bootstrap_remote_bundle(
         &pending.device_name,
     )?;
     if use_recovery_key && new_password.is_some() {
-        let _ = sync_client::upload_key_bundle(&conn, &cfg_path);
+        upload_key_bundle_or_queue(&conn, &cfg_path);
     }
 
     {
@@ -2139,6 +2213,7 @@ pub fn complete_bootstrap_existing_vault(
         &pending.auth_type,
         &pending.device_name,
     )?;
+    clear_pending_logout(&state.app_dir);
     sync_client::ensure_or_upload_key_bundle(conn, &cfg_path)?;
     if let Ok(mut p_guard) = state.pending_auth.lock() {
         *p_guard = None;
@@ -2230,6 +2305,10 @@ pub fn logout_sync(state: State<'_, AppState>) -> Result<(), String> {
         let db_guard = state.db.lock().map_err(|e| e.to_string())?;
         if let Some(conn) = db_guard.as_ref() {
             let _ = sync_client::logout_sync(conn);
+            clear_pending_logout(&state.app_dir);
+        } else {
+            let _ = std::fs::create_dir_all(&state.app_dir);
+            let _ = std::fs::write(pending_logout_path(&state.app_dir), "1");
         }
     }
     if let Ok(mut pending) = state.pending_auth.lock() {
@@ -2239,6 +2318,55 @@ pub fn logout_sync(state: State<'_, AppState>) -> Result<(), String> {
         *paused = false;
     }
     let _ = clear_welcome_done(&state.app_dir);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn reorder_entities(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    entity_type: String,
+    ordered_sync_ids: Vec<String>,
+) -> Result<(), String> {
+    let table = match entity_type.as_str() {
+        "streak" => "streaks",
+        "task" => "tasks",
+        "list" => "lists",
+        _ => return Err("Tipo de entidade inválido para reordenar.".into()),
+    };
+    let mut db_guard = state.db.lock().map_err(|e| e.to_string())?;
+    let conn = db_guard.as_mut().ok_or("Cofre bloqueado.")?;
+    let now = chrono::Utc::now().timestamp_millis();
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let sql = format!(
+        "UPDATE {table} SET order_index = ?1, updated_at = ?2, is_dirty = 1 WHERE sync_id = ?3 AND deleted_at IS NULL"
+    );
+    for (idx, sync_id) in ordered_sync_ids.iter().enumerate() {
+        tx.execute(&sql, params![idx as i32, now, sync_id])
+            .map_err(|e| e.to_string())?;
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    drop(db_guard);
+    sync_client::schedule_debounced_sync(app);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn set_app_language(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    lang: String,
+) -> Result<(), String> {
+    let normalized = match lang.trim().to_lowercase().as_str() {
+        "pt" | "en" | "es" | "it" | "de" | "tr" => lang.trim().to_lowercase(),
+        _ => "pt".to_string(),
+    };
+    if let Ok(mut guard) = state.language.lock() {
+        *guard = normalized.clone();
+    }
+    let _ = std::fs::create_dir_all(&state.app_dir);
+    std::fs::write(language_path(&state.app_dir), &normalized).map_err(|e| e.to_string())?;
+    crate::tray::update_tray_language(&app, &normalized);
     Ok(())
 }
 
@@ -2579,5 +2707,24 @@ mod tests {
         let (cnt, done) = compute_streak_metrics(&[this_week, this_week, last_week], "S");
         assert_eq!(cnt, 2);
         assert!(done);
+    }
+
+    #[test]
+    fn welcome_markers_and_saved_language_persist_cleanly() {
+        let dir = std::env::temp_dir().join(format!("mystreaks_cmd_test_{}", Uuid::new_v4()));
+        assert_eq!(load_saved_language(&dir), "pt");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(language_path(&dir), "de").unwrap();
+        assert_eq!(load_saved_language(&dir), "de");
+        std::fs::write(language_path(&dir), "invalid").unwrap();
+        assert_eq!(load_saved_language(&dir), "pt");
+
+        clear_welcome_done(&dir).unwrap();
+        assert!(force_welcome_path(&dir).exists());
+        mark_welcome_done(&dir).unwrap();
+        assert!(welcome_done_path(&dir).exists());
+        assert!(!force_welcome_path(&dir).exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

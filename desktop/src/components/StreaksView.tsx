@@ -11,11 +11,14 @@ import {
   Calendar,
   ChevronLeft,
   ChevronRight,
+  ArrowUp,
+  ArrowDown,
   RotateCcw,
 } from "lucide-react";
 import { DATE_LOCALES, TRANSLATIONS, type LangCode } from "../i18n";
 import type { StreakDto, TagDto } from "../types";
 import { getTagColor } from "../utils/tags";
+import { swapSyncIdOrder } from "../utils/reorder";
 import { useUndoToast } from "../hooks/useUndoToast";
 
 const TYPE_LABELS: Record<string, string> = {
@@ -236,6 +239,24 @@ export default function StreaksView({
     (s) => filterType === "ALL" || s.type === filterType
   );
 
+  const handleMoveStreak = async (index: number, direction: -1 | 1) => {
+    const nextOrder = swapSyncIdOrder(
+      filtered.map((s) => s.sync_id),
+      index,
+      direction
+    );
+    if (!nextOrder) return;
+    try {
+      await invoke("reorder_entities", {
+        entityType: "streak",
+        orderedSyncIds: nextOrder,
+      });
+      await loadStreaks();
+    } catch (err) {
+      setErrorMsg(String(err));
+    }
+  };
+
   const calCells = useMemo(() => {
     const year = calMonth.getFullYear();
     const month = calMonth.getMonth();
@@ -315,7 +336,16 @@ export default function StreaksView({
         </div>
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-          {filtered.map((s) => (
+          {filtered.map((s, idx) => {
+            const canMoveUp =
+              filterType === "ALL" &&
+              idx > 0 &&
+              filtered[idx - 1].is_archived === s.is_archived;
+            const canMoveDown =
+              filterType === "ALL" &&
+              idx < filtered.length - 1 &&
+              filtered[idx + 1].is_archived === s.is_archived;
+            return (
             <div
               key={s.sync_id}
               className={`rounded-2xl border p-4 flex flex-col justify-between gap-4 transition ${
@@ -367,6 +397,24 @@ export default function StreaksView({
                   <span>{s.count}</span>
                 </div>
                 <div className="flex items-center gap-1">
+                  {canMoveUp && (
+                    <button
+                      onClick={() => handleMoveStreak(idx, -1)}
+                      title={t.moveUp}
+                      className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800"
+                    >
+                      <ArrowUp className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                  {canMoveDown && (
+                    <button
+                      onClick={() => handleMoveStreak(idx, 1)}
+                      title={t.moveDown}
+                      className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800"
+                    >
+                      <ArrowDown className="w-3.5 h-3.5" />
+                    </button>
+                  )}
                   <button
                     onClick={() => {
                       const now = new Date();
@@ -402,7 +450,8 @@ export default function StreaksView({
                 </div>
               </div>
             </div>
-          ))}
+            );
+          })}
         </div>
       )}
 

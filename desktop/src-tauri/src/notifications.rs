@@ -6,6 +6,39 @@ use std::time::Duration;
 use tauri::{AppHandle, Manager};
 use tauri_plugin_notification::NotificationExt;
 
+fn streak_reminder_title(lang: &str) -> &'static str {
+    match lang {
+        "en" => "Streak Reminder 🔥",
+        "es" => "Recordatorio de Racha 🔥",
+        "it" => "Promemoria Serie 🔥",
+        "de" => "Streak-Erinnerung 🔥",
+        "tr" => "Seri Hatırlatıcısı 🔥",
+        _ => "Lembrete de Streak 🔥",
+    }
+}
+
+fn task_reminder_title(lang: &str, mins_before: i32) -> String {
+    if mins_before > 0 {
+        match lang {
+            "en" => format!("Starts in {mins_before} min ⏰"),
+            "es" => format!("Empieza en {mins_before} min ⏰"),
+            "it" => format!("Inizia tra {mins_before} min ⏰"),
+            "de" => format!("Startet in {mins_before} Min. ⏰"),
+            "tr" => format!("{mins_before} dk içinde başlıyor ⏰"),
+            _ => format!("Começa em {mins_before} min ⏰"),
+        }
+    } else {
+        match lang {
+            "en" => "Task Due ⏳".to_string(),
+            "es" => "Vencimiento de Tarea ⏳".to_string(),
+            "it" => "Scadenza Attività ⏳".to_string(),
+            "de" => "Aufgabe fällig ⏳".to_string(),
+            "tr" => "Görev Zamanı ⏳".to_string(),
+            _ => "Prazo de Tarefa ⏳".to_string(),
+        }
+    }
+}
+
 pub fn start_notification_scheduler(app: AppHandle) {
     thread::spawn(move || {
         let mut sent_keys: HashSet<String> = HashSet::new();
@@ -14,6 +47,11 @@ pub fn start_notification_scheduler(app: AppHandle) {
             thread::sleep(Duration::from_secs(30));
 
             let state = app.state::<AppState>();
+            let lang = state
+                .language
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_else(|_| "pt".to_string());
             let now = Local::now();
             let now_ms = now.timestamp_millis();
             let cur_hour = now.hour() as i32;
@@ -67,7 +105,7 @@ pub fn start_notification_scheduler(app: AppHandle) {
                                 if !sent_keys.contains(&key) {
                                     sent_keys.insert(key);
                                     to_notify.push((
-                                        "Lembrete de Streak 🔥".to_string(),
+                                        streak_reminder_title(&lang).to_string(),
                                         name,
                                         sync_id,
                                     ));
@@ -97,11 +135,7 @@ pub fn start_notification_scheduler(app: AppHandle) {
                                     let key = format!("task:{}:{}:{}", sync_id, trigger_ms, minute_bucket);
                                     if !sent_keys.contains(&key) {
                                         sent_keys.insert(key);
-                                        let title = if mins_before > 0 {
-                                            format!("Começa em {} min ⏰", mins_before)
-                                        } else {
-                                            "Prazo de Tarefa ⏳".to_string()
-                                        };
+                                        let title = task_reminder_title(&lang, mins_before);
                                         to_notify.push((title, name, sync_id));
                                     }
                                 }

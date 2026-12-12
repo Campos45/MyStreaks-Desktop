@@ -12,7 +12,8 @@ import {
   RotateCcw,
 } from "lucide-react";
 import { DATE_LOCALES, TRANSLATIONS, type LangCode } from "../i18n";
-import type { TaskDto } from "../types";
+import type { TagDto, TaskDto } from "../types";
+import { getTagColor } from "../utils/tags";
 import { useUndoToast } from "../hooks/useUndoToast";
 
 function getMonday(d: Date): Date {
@@ -39,9 +40,11 @@ function isSameDay(a: Date, b: Date): boolean {
 }
 
 export default function WeekView({
+  tags = [],
   lang,
   syncVersion = 0,
 }: {
+  tags?: TagDto[];
   lang: LangCode;
   syncVersion?: number;
 }) {
@@ -55,6 +58,8 @@ export default function WeekView({
   const [name, setName] = useState("");
   const [startTime, setStartTime] = useState("09:00");
   const [endTime, setEndTime] = useState("10:00");
+  const [priority, setPriority] = useState(3);
+  const [tag, setTag] = useState("");
   const [notes, setNotes] = useState("");
   const [reminderMins, setReminderMins] = useState(15);
   const [repeatDays, setRepeatDays] = useState<number[]>([]);
@@ -126,6 +131,8 @@ export default function WeekView({
     setName("");
     setStartTime("09:00");
     setEndTime("10:00");
+    setPriority(3);
+    setTag("");
     setNotes("");
     setReminderMins(15);
     setError(null);
@@ -137,6 +144,8 @@ export default function WeekView({
     setName(item.name);
     setStartTime(item.due_date ? formatTime(item.due_date) : "09:00");
     setEndTime(item.end_date ? formatTime(item.end_date) : "10:00");
+    setPriority(Math.min(5, Math.max(1, item.priority || 3)));
+    setTag(item.tag ?? "");
     setNotes(item.notes ?? "");
     setReminderMins(item.reminder_minutes_before ?? 15);
     setError(null);
@@ -180,8 +189,8 @@ export default function WeekView({
         input: {
           sync_id: editingItem.sync_id,
           name: name.trim(),
-          priority: editingItem.priority || 3,
-          tag: editingItem.tag,
+          priority,
+          tag: tag.trim() || null,
           notes: notes.trim() || null,
           due_date: due,
           end_date: end,
@@ -228,6 +237,8 @@ export default function WeekView({
             notes: notes.trim() || null,
             reminder_minutes_before: reminderMins,
             recurrence_id: recurrenceId,
+            priority,
+            tag: tag.trim() || null,
           });
         }
       }
@@ -447,6 +458,23 @@ export default function WeekView({
                     >
                       {item.name}
                     </div>
+                    {(item.tag || item.priority >= 4) && (
+                      <div className="flex flex-wrap items-center gap-1">
+                        {item.tag && (
+                          <span
+                            className="text-[10px] px-1.5 py-0.5 rounded text-white font-medium"
+                            style={{ backgroundColor: getTagColor(tags, item.tag, "T") }}
+                          >
+                            {item.tag}
+                          </span>
+                        )}
+                        {item.priority >= 4 && (
+                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300">
+                            P{item.priority}
+                          </span>
+                        )}
+                      </div>
+                    )}
                     {item.notes && (
                       <div className="text-[11px] text-slate-400 line-clamp-2">
                         {item.notes}
@@ -576,6 +604,44 @@ export default function WeekView({
                   onChange={(e) => setReminderMins(Number(e.target.value))}
                   className="w-full rounded-xl bg-slate-950 border border-slate-800 px-2.5 py-2 text-sm text-white"
                 />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs text-slate-300 mb-1">
+                  {t.priorityLabel}
+                </label>
+                <select
+                  value={priority}
+                  onChange={(e) => setPriority(Number(e.target.value))}
+                  className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-xs text-white"
+                >
+                  <option value={5}>5 - Urgente ★★★★★</option>
+                  <option value={4}>4 - Alta ★★★★</option>
+                  <option value={3}>3 - Normal ★★★</option>
+                  <option value={2}>2 - Baixa ★★</option>
+                  <option value={1}>1 - Mínima ★</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs text-slate-300 mb-1">
+                  {t.tagOptional}
+                </label>
+                <input
+                  list="week-tags-list"
+                  value={tag}
+                  onChange={(e) => setTag(e.target.value)}
+                  placeholder="Ex: Pessoal"
+                  className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-xs text-white"
+                />
+                <datalist id="week-tags-list">
+                  {tags
+                    .filter((tg) => tg.type === "T")
+                    .map((tg) => (
+                      <option key={tg.sync_id} value={tg.name} />
+                    ))}
+                </datalist>
               </div>
             </div>
 

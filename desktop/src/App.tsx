@@ -91,6 +91,7 @@ export default function App() {
 
   useEffect(() => {
     document.documentElement.lang = lang;
+    invoke("set_app_language", { lang }).catch(() => {});
   }, [lang]);
 
   const handleChangeLang = (next: LangCode) => {
@@ -254,6 +255,7 @@ export default function App() {
     return (
       <WelcomeAuthScreen
         status={status}
+        lang={lang}
         onFinishedOffline={async () => {
           await refreshStatus(false);
         }}
@@ -493,7 +495,7 @@ export default function App() {
       <main className="flex-1 p-8 overflow-y-auto">
         {activeTab === "streaks" && <StreaksView syncVersion={syncVersion} tags={tags} lang={lang} />}
         {activeTab === "tasks" && <TasksView syncVersion={syncVersion} tags={tags} lang={lang} />}
-        {activeTab === "week" && <WeekView syncVersion={syncVersion} lang={lang} />}
+        {activeTab === "week" && <WeekView syncVersion={syncVersion} tags={tags} lang={lang} />}
         {activeTab === "diary" && <DiaryView syncVersion={syncVersion} lang={lang} />}
         {activeTab === "lists" && (
           <Suspense

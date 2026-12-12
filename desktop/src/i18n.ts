@@ -78,6 +78,16 @@ export interface TranslationDict {
   localVersion: string;
   remoteVersion: string;
   allLabel: string;
+  deleteAccount: string;
+  deleteAccountConfirm: string;
+  localRegDisabledNotice: string;
+  moveUp: string;
+  moveDown: string;
+  includeRecurring: string;
+  endDateOptional: string;
+  reminderMinutes: string;
+  priorityLabel: string;
+  tagOptional: string;
   weekdayInitials: string[];
   weekdayShort: string[];
 }
@@ -144,6 +154,18 @@ export const TRANSLATIONS: Record<LangCode, TranslationDict> = {
     localVersion: "Versão Local (PC)",
     remoteVersion: "Versão Remota (Servidor)",
     allLabel: "Todas",
+    deleteAccount: "Eliminar Conta no Servidor",
+    deleteAccountConfirm:
+      "Esta ação elimina permanentemente a tua conta, sessões e registos E2EE no servidor CasaOS. Os dados locais continuam neste PC.",
+    localRegDisabledNotice:
+      "O registo de novas contas locais está desativado neste servidor. Usa Entrar ou Google.",
+    moveUp: "Mover para cima",
+    moveDown: "Mover para baixo",
+    includeRecurring: "Incluir recorrentes",
+    endDateOptional: "Data & Hora de fim (opcional)",
+    reminderMinutes: "Aviso (min antes)",
+    priorityLabel: "Prioridade",
+    tagOptional: "Tag (opcional)",
     weekdayInitials: ["S", "T", "Q", "Q", "S", "S", "D"],
     weekdayShort: ["Seg", "Ter", "Qua", "Qui", "Sex", "Sáb", "Dom"],
   },
@@ -208,6 +230,18 @@ export const TRANSLATIONS: Record<LangCode, TranslationDict> = {
     localVersion: "Local Version (PC)",
     remoteVersion: "Remote Version (Server)",
     allLabel: "All",
+    deleteAccount: "Delete Server Account",
+    deleteAccountConfirm:
+      "This permanently deletes your account, sessions, and E2EE records on the CasaOS server. Local data on this PC is kept.",
+    localRegDisabledNotice:
+      "New local account registration is disabled on this server. Use Sign In or Google.",
+    moveUp: "Move up",
+    moveDown: "Move down",
+    includeRecurring: "Include recurring",
+    endDateOptional: "End Date & Time (optional)",
+    reminderMinutes: "Reminder (min before)",
+    priorityLabel: "Priority",
+    tagOptional: "Tag (optional)",
     weekdayInitials: ["M", "T", "W", "T", "F", "S", "S"],
     weekdayShort: ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"],
   },
@@ -272,6 +306,18 @@ export const TRANSLATIONS: Record<LangCode, TranslationDict> = {
     localVersion: "Versión Local (PC)",
     remoteVersion: "Versión Remota (Servidor)",
     allLabel: "Todas",
+    deleteAccount: "Eliminar Cuenta del Servidor",
+    deleteAccountConfirm:
+      "Esta acción elimina permanentemente tu cuenta, sesiones y registros E2EE del servidor. Tus datos locales se mantienen en este PC.",
+    localRegDisabledNotice:
+      "El registro de cuentas locales está desactivado en este servidor. Usa Iniciar sesión o Google.",
+    moveUp: "Subir",
+    moveDown: "Bajar",
+    includeRecurring: "Incluir recurrentes",
+    endDateOptional: "Fecha y hora de fin (opcional)",
+    reminderMinutes: "Aviso (min antes)",
+    priorityLabel: "Prioridad",
+    tagOptional: "Etiqueta (opcional)",
     weekdayInitials: ["L", "M", "X", "J", "V", "S", "D"],
     weekdayShort: ["Lun", "Mar", "Mié", "Jue", "Vie", "Sáb", "Dom"],
   },
@@ -336,6 +382,18 @@ export const TRANSLATIONS: Record<LangCode, TranslationDict> = {
     localVersion: "Versione Locale (PC)",
     remoteVersion: "Versione Remota (Server)",
     allLabel: "Tutte",
+    deleteAccount: "Elimina Account Server",
+    deleteAccountConfirm:
+      "Questa azione elimina permanentemente il tuo account, le sessioni e i dati E2EE dal server. I dati locali su questo PC restano.",
+    localRegDisabledNotice:
+      "La registrazione di nuovi account locali è disabilitata su questo server. Usa Accedi o Google.",
+    moveUp: "Sposta su",
+    moveDown: "Sposta giù",
+    includeRecurring: "Includi ricorrenti",
+    endDateOptional: "Data e ora fine (opzionale)",
+    reminderMinutes: "Promemoria (min prima)",
+    priorityLabel: "Priorità",
+    tagOptional: "Tag (opzionale)",
     weekdayInitials: ["L", "M", "M", "G", "V", "S", "D"],
     weekdayShort: ["Lun", "Mar", "Mer", "Gio", "Ven", "Sab", "Dom"],
   },
@@ -400,6 +458,18 @@ export const TRANSLATIONS: Record<LangCode, TranslationDict> = {
     localVersion: "Lokale Version (PC)",
     remoteVersion: "Remote-Version (Server)",
     allLabel: "Alle",
+    deleteAccount: "Serverkonto löschen",
+    deleteAccountConfirm:
+      "Dadurch werden Ihr Konto, alle Sitzungen und alle verschlüsselten E2EE-Daten auf dem Server dauerhaft gelöscht. Lokale Daten bleiben erhalten.",
+    localRegDisabledNotice:
+      "Die Registrierung neuer lokaler Konten ist auf diesem Server deaktiviert. Nutzen Sie Anmelden oder Google.",
+    moveUp: "Nach oben",
+    moveDown: "Nach unten",
+    includeRecurring: "Wiederkehrende einbeziehen",
+    endDateOptional: "Enddatum & -zeit (optional)",
+    reminderMinutes: "Erinnerung (Min. vorher)",
+    priorityLabel: "Priorität",
+    tagOptional: "Tag (optional)",
     weekdayInitials: ["M", "D", "M", "D", "F", "S", "S"],
     weekdayShort: ["Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"],
   },
@@ -464,6 +534,18 @@ export const TRANSLATIONS: Record<LangCode, TranslationDict> = {
     localVersion: "Yerel Sürüm (PC)",
     remoteVersion: "Uzak Sürüm (Sunucu)",
     allLabel: "Tümü",
+    deleteAccount: "Sunucu Hesabını Sil",
+    deleteAccountConfirm:
+      "Bu işlem sunucudaki hesabınızı, oturumlarınızı ve E2EE verilerinizi kalıcı olarak siler. Bu bilgisayardaki yerel veriler korunur.",
+    localRegDisabledNotice:
+      "Bu sunucuda yeni yerel hesap kaydı devre dışı. Giriş veya Google kullanın.",
+    moveUp: "Yukarı taşı",
+    moveDown: "Aşağı taşı",
+    includeRecurring: "Yinelenenleri dahil et",
+    endDateOptional: "Bitiş Tarihi ve Saati (isteğe bağlı)",
+    reminderMinutes: "Hatırlatıcı (dk önce)",
+    priorityLabel: "Öncelik",
+    tagOptional: "Etiket (isteğe bağlı)",
     weekdayInitials: ["P", "S", "Ç", "P", "C", "C", "P"],
     weekdayShort: ["Pzt", "Sal", "Çar", "Per", "Cum", "Cmt", "Paz"],
   },

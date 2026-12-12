@@ -721,7 +721,16 @@ pub fn ensure_or_upload_key_bundle(conn: &Connection, cfg_path: &Path) -> Result
         return Err(format!("Falha ao guardar key-bundle: {}", put_resp.text().unwrap_or_default()));
     }
     set_meta(conn, "key_bundle_conflict", "0")?;
+    set_meta(conn, "pending_key_bundle_upload", "0")?;
     Ok(true)
+}
+
+pub fn mark_pending_key_bundle_upload(conn: &Connection, pending: bool) -> Result<(), String> {
+    set_meta(
+        conn,
+        "pending_key_bundle_upload",
+        if pending { "1" } else { "0" },
+    )
 }
 
 pub fn upload_key_bundle(conn: &Connection, cfg_path: &Path) -> Result<(), String> {
@@ -756,6 +765,7 @@ pub fn upload_key_bundle(conn: &Connection, cfg_path: &Path) -> Result<(), Strin
         return Err(format!("Falha ao guardar key-bundle: {}", resp.text().unwrap_or_default()));
     }
     set_meta(conn, "key_bundle_conflict", "0")?;
+    set_meta(conn, "pending_key_bundle_upload", "0")?;
     Ok(())
 }
 
@@ -1374,6 +1384,7 @@ struct SyncSnapshot {
     since_rev: i64,
     device_name: String,
     dirty_plain: HashMap<(String, String), (i64, Value, Option<i64>, i64)>, // (base_rev, json, deleted_at, updated_at)
+    pending_key_bundle: Option<VaultConfig>,
 }
 
 fn entity_label_and_summary(entity_type: &str, v: &Value, deleted_at: Option<i64>) -> (String, String) {
@@ -1477,6 +1488,13 @@ fn collect_local_meta_map(conn: &Connection) -> Result<HashMap<(String, String),
 }
 
 fn collect_sync_snapshot(conn: &Connection) -> Result<SyncSnapshot, String> {
+    collect_sync_snapshot_with_cfg(conn, None)
+}
+
+fn collect_sync_snapshot_with_cfg(
+    conn: &Connection,
+    cfg_path: Option<&Path>,
+) -> Result<SyncSnapshot, String> {
     let base = get_meta(conn, "server_url").ok_or("URL do servidor não configurado.")?;
     if base.is_empty() {
         return Err("URL do servidor não configurado.".into());
@@ -1487,6 +1505,12 @@ fn collect_sync_snapshot(conn: &Connection) -> Result<SyncSnapshot, String> {
         .and_then(|v| v.parse::<i64>().ok())
         .unwrap_or(0);
     let device_name = get_meta(conn, "device_name").unwrap_or_else(|| "MyStreaks Desktop".into());
+    let pending_key_bundle = if get_meta(conn, "pending_key_bundle_upload").as_deref() == Some("1")
+    {
+        cfg_path.and_then(|p| crypto::read_vault_config(p).ok())
+    } else {
+        None
+    };
 
     let mut dirty_plain = HashMap::new();
     let mut dirty_subtasks = collect_dirty_subtasks_map(conn)?;
@@ -1525,6 +1549,7 @@ fn collect_sync_snapshot(conn: &Connection) -> Result<SyncSnapshot, String> {
         since_rev,
         device_name,
         dirty_plain,
+        pending_key_bundle,
     })
 }
 
@@ -1552,6 +1577,15 @@ struct NetworkSyncOutput {
     push_conflicts: Vec<DecryptedConflictItem>,
     pulled_items: Vec<DecryptedPullItem>,
     final_cursor: i64,
+    key_bundle_uploaded: bool,
+}
+
+struct PartialSyncError {
+    message: String,
+    refreshed_auth: Option<AuthResponse>,
+    applied: Vec<AppliedItem>,
+    push_conflicts: Vec<DecryptedConflictItem>,
+    key_bundle_uploaded: bool,
 }
 
 fn fetch_all_pulled_items(
@@ -1622,22 +1656,78 @@ fn execute_network_sync(
     snap: &SyncSnapshot,
     dek: &[u8; 32],
     force_overwrite_older: bool,
-) -> Result<NetworkSyncOutput, String> {
+) -> Result<NetworkSyncOutput, PartialSyncError> {
     let mut access_token = snap.access_token.clone();
     let mut refresh_token = snap.refresh_token.clone();
     let mut refreshed_auth: Option<AuthResponse> = None;
+    let mut key_bundle_uploaded = false;
+    let mut applied_all: Vec<AppliedItem> = Vec::new();
+    let mut push_conflicts: Vec<DecryptedConflictItem> = Vec::new();
 
     if access_token.is_empty() {
-        let auth = refresh_access_token_http(&snap.base, &refresh_token)?;
+        let auth = refresh_access_token_http(&snap.base, &refresh_token).map_err(|message| {
+            PartialSyncError {
+                message,
+                refreshed_auth: None,
+                applied: Vec::new(),
+                push_conflicts: Vec::new(),
+                key_bundle_uploaded: false,
+            }
+        })?;
         access_token = auth.access_token.clone();
         refresh_token = auth.refresh_token.clone();
         refreshed_auth = Some(auth);
     }
 
+    if let Some(ref cfg) = snap.pending_key_bundle {
+        let (resp, maybe_auth) = send_with_refresh(
+            &snap.base,
+            &mut access_token,
+            &mut refresh_token,
+            |client, tok| {
+                client
+                    .put(format!("{}/auth/key-bundle", snap.base))
+                    .bearer_auth(tok)
+                    .json(cfg)
+            },
+        )
+        .map_err(|message| PartialSyncError {
+            message,
+            refreshed_auth: refreshed_auth.clone(),
+            applied: Vec::new(),
+            push_conflicts: Vec::new(),
+            key_bundle_uploaded: false,
+        })?;
+        if let Some(a) = maybe_auth {
+            refreshed_auth = Some(a);
+        }
+        if !resp.status().is_success() {
+            return Err(PartialSyncError {
+                message: format!(
+                    "Falha ao sincronizar key-bundle pendente: {}",
+                    resp.text().unwrap_or_default()
+                ),
+                refreshed_auth,
+                applied: Vec::new(),
+                push_conflicts: Vec::new(),
+                key_bundle_uploaded: false,
+            });
+        }
+        key_bundle_uploaded = true;
+    }
+
     // 1. Encrypt dirty payloads outside DB lock
     let mut push_records: Vec<PushRecord> = Vec::with_capacity(snap.dirty_plain.len());
     for ((entity_type, sync_id), (base_rev, val, deleted_at, updated_at)) in &snap.dirty_plain {
-        let cipher = crypto::encrypt_e2ee_payload(dek, &val.to_string())?;
+        let cipher = crypto::encrypt_e2ee_payload(dek, &val.to_string()).map_err(|message| {
+            PartialSyncError {
+                message,
+                refreshed_auth: refreshed_auth.clone(),
+                applied: Vec::new(),
+                push_conflicts: Vec::new(),
+                key_bundle_uploaded,
+            }
+        })?;
         push_records.push(PushRecord {
             entity_type: entity_type.clone(),
             sync_id: sync_id.clone(),
@@ -1647,9 +1737,6 @@ fn execute_network_sync(
             deleted_at: *deleted_at,
         });
     }
-
-    let mut applied_all: Vec<AppliedItem> = Vec::new();
-    let mut push_conflicts: Vec<DecryptedConflictItem> = Vec::new();
 
     for chunk in push_records.chunks(200) {
         let chunk_vec = chunk.to_vec();
@@ -1667,20 +1754,48 @@ fn execute_network_sync(
                         "forceOverwriteOlder": force_overwrite_older
                     }))
             },
-        )?;
+        )
+        .map_err(|message| PartialSyncError {
+            message,
+            refreshed_auth: refreshed_auth.clone(),
+            applied: std::mem::take(&mut applied_all),
+            push_conflicts: std::mem::take(&mut push_conflicts),
+            key_bundle_uploaded,
+        })?;
         if let Some(a) = maybe_auth {
             refreshed_auth = Some(a);
         }
         if !resp.status().is_success() {
-            return Err(format!(
-                "Erro no servidor (/sync/push): {}",
-                resp.text().unwrap_or_default()
-            ));
+            return Err(PartialSyncError {
+                message: format!(
+                    "Erro no servidor (/sync/push): {}",
+                    resp.text().unwrap_or_default()
+                ),
+                refreshed_auth,
+                applied: applied_all,
+                push_conflicts,
+                key_bundle_uploaded,
+            });
         }
-        let push_res: PushResponse = resp.json().map_err(|e| e.to_string())?;
+        let push_res: PushResponse = resp.json().map_err(|e| PartialSyncError {
+            message: e.to_string(),
+            refreshed_auth: refreshed_auth.clone(),
+            applied: std::mem::take(&mut applied_all),
+            push_conflicts: std::mem::take(&mut push_conflicts),
+            key_bundle_uploaded,
+        })?;
         applied_all.extend(push_res.applied);
         for c in push_res.conflicts {
-            let remote_plain = crypto::decrypt_e2ee_payload(dek, &c.remote_ciphertext_b64)?;
+            let remote_plain =
+                crypto::decrypt_e2ee_payload(dek, &c.remote_ciphertext_b64).map_err(|message| {
+                    PartialSyncError {
+                        message,
+                        refreshed_auth: refreshed_auth.clone(),
+                        applied: std::mem::take(&mut applied_all),
+                        push_conflicts: std::mem::take(&mut push_conflicts),
+                        key_bundle_uploaded,
+                    }
+                })?;
             let remote_val: Value = serde_json::from_str(&remote_plain).unwrap_or(Value::Null);
             push_conflicts.push(DecryptedConflictItem {
                 entity_type: c.entity_type,
@@ -1694,14 +1809,25 @@ fn execute_network_sync(
     }
 
     // 2. Paginated pull (skip records just pushed by this run)
-    let (mut pulled_items, final_cursor) = fetch_all_pulled_items(
+    let (mut pulled_items, final_cursor) = match fetch_all_pulled_items(
         &snap.base,
         &mut access_token,
         &mut refresh_token,
         &mut refreshed_auth,
         dek,
         snap.since_rev,
-    )?;
+    ) {
+        Ok(res) => res,
+        Err(message) => {
+            return Err(PartialSyncError {
+                message,
+                refreshed_auth,
+                applied: applied_all,
+                push_conflicts,
+                key_bundle_uploaded,
+            });
+        }
+    };
     if !applied_all.is_empty() && !pulled_items.is_empty() {
         let just_pushed: HashSet<(String, String, i64)> = applied_all
             .iter()
@@ -1718,6 +1844,7 @@ fn execute_network_sync(
         push_conflicts,
         pulled_items,
         final_cursor,
+        key_bundle_uploaded,
     })
 }
 
@@ -2039,12 +2166,17 @@ fn persist_push_stage(
     refreshed_auth: Option<&AuthResponse>,
     applied: &[AppliedItem],
     push_conflicts: &[DecryptedConflictItem],
+    key_bundle_uploaded: bool,
     now: i64,
 ) -> Result<usize, String> {
     let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
     if let Some(auth) = refreshed_auth {
         set_meta(&tx, "access_token", &auth.access_token)?;
         set_meta(&tx, "refresh_token", &auth.refresh_token)?;
+    }
+    if key_bundle_uploaded {
+        set_meta(&tx, "pending_key_bundle_upload", "0")?;
+        set_meta(&tx, "key_bundle_conflict", "0")?;
     }
 
     for a in applied {
@@ -2208,6 +2340,7 @@ fn apply_network_sync_output(
         out.refreshed_auth.as_ref(),
         &out.applied,
         &out.push_conflicts,
+        out.key_bundle_uploaded,
         now,
     )?;
     apply_pull_stage(
@@ -2223,7 +2356,24 @@ fn apply_network_sync_output(
 
 pub fn sync_now(app: &AppHandle, conn: &Connection, dek: &[u8; 32]) -> Result<SyncResultDto, String> {
     let snap = collect_sync_snapshot(conn)?;
-    let out = execute_network_sync(&snap, dek, false)?;
+    let out = execute_network_sync(&snap, dek, false).map_err(|partial| {
+        if !partial.applied.is_empty()
+            || !partial.push_conflicts.is_empty()
+            || partial.refreshed_auth.is_some()
+            || partial.key_bundle_uploaded
+        {
+            let _ = persist_push_stage(
+                conn,
+                &snap,
+                partial.refreshed_auth.as_ref(),
+                &partial.applied,
+                &partial.push_conflicts,
+                partial.key_bundle_uploaded,
+                chrono::Utc::now().timestamp_millis(),
+            );
+        }
+        partial.message
+    })?;
     apply_network_sync_output(app, conn, &snap, out)
 }
 
@@ -2240,6 +2390,7 @@ pub fn sync_now_state_with_options(
 ) -> Result<SyncResultDto, String> {
     let _sync_guard = state.sync_lock.lock().map_err(|e| e.to_string())?;
     let now = chrono::Utc::now().timestamp_millis();
+    let cfg_path = crate::commands::vault_config_path(&state.app_dir);
 
     let (snap, dek, local_meta, local_active) = {
         let db_guard = state.db.lock().map_err(|e| e.to_string())?;
@@ -2247,7 +2398,7 @@ pub fn sync_now_state_with_options(
         let dek_guard = state.dek.lock().map_err(|e| e.to_string())?;
         let dek = *dek_guard.as_ref().ok_or("Chave de encriptação indisponível.")?;
         (
-            collect_sync_snapshot(conn)?,
+            collect_sync_snapshot_with_cfg(conn, Some(&cfg_path))?,
             dek,
             collect_local_meta_map(conn)?,
             count_active_local_records(conn),
@@ -2256,7 +2407,27 @@ pub fn sync_now_state_with_options(
 
     let out = match execute_network_sync(&snap, &dek, force_overwrite_older) {
         Ok(o) => o,
-        Err(err) => {
+        Err(partial) => {
+            if !partial.applied.is_empty()
+                || !partial.push_conflicts.is_empty()
+                || partial.refreshed_auth.is_some()
+                || partial.key_bundle_uploaded
+            {
+                if let Ok(db_guard) = state.db.lock() {
+                    if let Some(conn) = db_guard.as_ref() {
+                        let _ = persist_push_stage(
+                            conn,
+                            &snap,
+                            partial.refreshed_auth.as_ref(),
+                            &partial.applied,
+                            &partial.push_conflicts,
+                            partial.key_bundle_uploaded,
+                            now,
+                        );
+                    }
+                }
+            }
+            let err = partial.message;
             let st = if err.contains("rede")
                 || err.contains("timeout")
                 || err.contains("ligação")
@@ -2288,6 +2459,7 @@ pub fn sync_now_state_with_options(
             out.refreshed_auth.as_ref(),
             &out.applied,
             &out.push_conflicts,
+            out.key_bundle_uploaded,
             now,
         )?
     };
@@ -3089,6 +3261,7 @@ mod tests {
             since_rev: 5,
             device_name: "Desktop".into(),
             dirty_plain: HashMap::new(),
+            pending_key_bundle: None,
         };
         let mut local_meta = HashMap::new();
         local_meta.insert(
@@ -3132,5 +3305,51 @@ mod tests {
         assert_eq!(preview.pull_delete_count, 3);
         assert_eq!(preview.risk_warnings.len(), 2);
         assert_eq!(preview.last_sync_device.as_deref(), Some("Pixel"));
+    }
+
+    #[test]
+    fn pending_key_bundle_snapshot_and_partial_push_stage_persist() {
+        let db = setup_mem_db();
+        let dek = random_bytes::<32>();
+        let cfg_path = db.dir.join("vault.json");
+        let _ = crate::crypto::create_vault(&cfg_path, "testpass123").unwrap();
+
+        set_meta(&db.conn, "server_url", "http://localhost:8443").unwrap();
+        set_meta(&db.conn, "refresh_token", "rt-1").unwrap();
+        mark_pending_key_bundle_upload(&db.conn, true).unwrap();
+
+        db.conn
+            .execute(
+                "INSERT INTO tasks (sync_id, name, is_completed, priority, updated_at, is_dirty)
+                 VALUES ('t-partial', 'Chunk 1', 0, 3, 5555, 1)",
+                [],
+            )
+            .unwrap();
+
+        let snap = collect_sync_snapshot_with_cfg(&db.conn, Some(&cfg_path)).unwrap();
+        assert!(snap.pending_key_bundle.is_some());
+        let _ = &dek;
+
+        let applied = vec![AppliedItem {
+            entity_type: "task".into(),
+            sync_id: "t-partial".into(),
+            new_revision: 11,
+        }];
+        persist_push_stage(&db.conn, &snap, None, &applied, &[], true, 6000).unwrap();
+
+        assert_eq!(
+            get_meta(&db.conn, "pending_key_bundle_upload").as_deref(),
+            Some("0")
+        );
+        let (rev, dirty): (i64, i32) = db
+            .conn
+            .query_row(
+                "SELECT base_revision, is_dirty FROM tasks WHERE sync_id = 't-partial'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(rev, 11);
+        assert_eq!(dirty, 0);
     }
 }
