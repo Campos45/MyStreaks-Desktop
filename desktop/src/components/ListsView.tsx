@@ -20,6 +20,12 @@ import {
   Search,
   Heading1,
   Heading2,
+  Heading3,
+  Quote,
+  Code,
+  Minus,
+  CheckSquare,
+  Check,
   Undo2,
   Redo2,
   ArrowUp,
@@ -28,10 +34,42 @@ import {
   X,
 } from "lucide-react";
 import { TRANSLATIONS, type LangCode } from "../i18n";
-import type { ListDto, TagDto } from "../types";
+import type { ListChecklistItemDto, ListDto, TagDto } from "../types";
 import { getTagColor } from "../utils/tags";
 import { swapSyncIdOrder } from "../utils/reorder";
+import { getContrastTextColor } from "../utils/schedule";
 import { useUndoToast } from "../hooks/useUndoToast";
+
+function parseChecklistJson(raw: string | null | undefined): ListChecklistItemDto[] {
+  if (!raw) return [];
+  try {
+    const arr = JSON.parse(raw);
+    if (!Array.isArray(arr)) return [];
+    return arr
+      .filter((x) => x && typeof x.text === "string" && x.text.trim().length > 0)
+      .map((x, idx) => ({
+        sync_id: typeof x.sync_id === "string" && x.sync_id ? x.sync_id : crypto.randomUUID(),
+        text: String(x.text),
+        is_checked: Boolean(x.is_checked),
+        order_index: typeof x.order_index === "number" ? x.order_index : idx,
+      }))
+      .sort((a, b) => a.order_index - b.order_index);
+  } catch {
+    return [];
+  }
+}
+
+function serializeChecklistJson(items: ListChecklistItemDto[]): string {
+  const normalized = items
+    .filter((i) => i.text.trim().length > 0)
+    .map((i, idx) => ({
+      sync_id: i.sync_id || crypto.randomUUID(),
+      text: i.text.trim(),
+      is_checked: Boolean(i.is_checked),
+      order_index: idx,
+    }));
+  return JSON.stringify(normalized);
+}
 
 const NOTE_COLORS = [
   "#1e293b",
@@ -76,6 +114,9 @@ export default function ListsView({
   const [bgColor, setBgColor] = useState("#1e293b");
   const [isPinned, setIsPinned] = useState(false);
   const [isArchived, setIsArchived] = useState(false);
+  const [checklistItems, setChecklistItems] = useState<ListChecklistItemDto[]>([]);
+  const [showChecklistSection, setShowChecklistSection] = useState(false);
+  const [newCheckItem, setNewCheckItem] = useState("");
 
   const { undoItem, showUndo, clearUndo } = useUndoToast();
 
@@ -121,6 +162,10 @@ export default function ListsView({
       setBgColor(item.background_color || "#1e293b");
       setIsPinned(item.is_pinned);
       setIsArchived(item.is_archived);
+      const parsedChecklist = parseChecklistJson(item.checklist_json);
+      setChecklistItems(parsedChecklist);
+      setShowChecklistSection(parsedChecklist.length > 0);
+      setNewCheckItem("");
       editor?.commands.setContent(DOMPurify.sanitize(item.content || ""));
     } else {
       setEditing(null);
@@ -130,6 +175,9 @@ export default function ListsView({
       setBgColor("#1e293b");
       setIsPinned(false);
       setIsArchived(false);
+      setChecklistItems([]);
+      setShowChecklistSection(false);
+      setNewCheckItem("");
       editor?.commands.setContent("");
     }
   };
@@ -138,8 +186,20 @@ export default function ListsView({
     const rawHtml = editor?.getHTML() ?? "";
     const sanitizedHtml = DOMPurify.sanitize(rawHtml);
     const plainText = editor?.getText().trim() ?? "";
+    const pendingCheck = newCheckItem.trim();
+    const finalChecklist = pendingCheck
+      ? [
+          ...checklistItems,
+          {
+            sync_id: crypto.randomUUID(),
+            text: pendingCheck,
+            is_checked: false,
+            order_index: checklistItems.length,
+          },
+        ]
+      : checklistItems;
 
-    if (!name.trim() && !plainText && isNew) {
+    if (!name.trim() && !plainText && finalChecklist.length === 0 && isNew) {
       setIsNew(false);
       setEditing(null);
       return;
@@ -155,6 +215,7 @@ export default function ListsView({
           background_color: bgColor,
           is_pinned: isPinned,
           is_archived: isArchived,
+          checklist_json: serializeChecklistJson(finalChecklist),
         },
       });
       setEditing(null);
@@ -163,6 +224,50 @@ export default function ListsView({
     } catch (err) {
       setErrorMsg(String(err));
     }
+  };
+
+  const handleToggleCardChecklistItem = async (
+    item: ListDto,
+    checkSyncId: string
+  ) => {
+    const parsed = parseChecklistJson(item.checklist_json).map((c) =>
+      c.sync_id === checkSyncId ? { ...c, is_checked: !c.is_checked } : c
+    );
+    try {
+      await invoke("upsert_list", {
+        input: {
+          sync_id: item.sync_id,
+          name: item.name,
+          content: item.content,
+          tag: item.tag,
+          background_color: item.background_color,
+          is_pinned: item.is_pinned,
+          is_archived: item.is_archived,
+          checklist_json: serializeChecklistJson(parsed),
+        },
+      });
+      await loadLists();
+    } catch (err) {
+      setErrorMsg(String(err));
+    }
+  };
+
+  const handleAddCheckItems = () => {
+    const lines = newCheckItem
+      .split("\n")
+      .map((s) => s.replace(/^[-*]\s*\[[ xX]?\]\s*/, "").trim())
+      .filter(Boolean);
+    if (lines.length === 0) return;
+    setChecklistItems((prev) => [
+      ...prev,
+      ...lines.map((line, i) => ({
+        sync_id: crypto.randomUUID(),
+        text: line,
+        is_checked: false,
+        order_index: prev.length + i,
+      })),
+    ]);
+    setNewCheckItem("");
   };
 
   const handleDelete = async (item: ListDto) => {
@@ -200,7 +305,14 @@ export default function ListsView({
       if (searchQuery.trim()) {
         const q = searchQuery.toLowerCase();
         const plain = (item.content || "").replace(/<[^>]+>/g, " ").toLowerCase();
-        if (!item.name.toLowerCase().includes(q) && !plain.includes(q)) {
+        const checklistText = parseChecklistJson(item.checklist_json)
+          .map((c) => c.text.toLowerCase())
+          .join(" ");
+        if (
+          !item.name.toLowerCase().includes(q) &&
+          !plain.includes(q) &&
+          !checklistText.includes(q)
+        ) {
           return false;
         }
       }
@@ -357,25 +469,78 @@ export default function ListsView({
                     </div>
                   </div>
                   <div
-                    className={`text-xs line-clamp-6 prose prose-sm max-w-none ${
+                    className={`text-xs line-clamp-5 prose prose-sm max-w-none ${
                       light ? "text-slate-700" : "text-slate-300"
                     }`}
                     dangerouslySetInnerHTML={{
                       __html: sanitizedById[item.sync_id] ?? "",
                     }}
                   />
+                  {(() => {
+                    const cardChecklist = parseChecklistJson(item.checklist_json);
+                    if (cardChecklist.length === 0) return null;
+                    const doneCount = cardChecklist.filter((c) => c.is_checked).length;
+                    return (
+                      <div className="space-y-1 pt-1 border-t border-current/10">
+                        <div
+                          className={`text-[10px] font-semibold ${
+                            light ? "text-slate-600" : "text-slate-300"
+                          }`}
+                        >
+                          Checklist ({doneCount}/{cardChecklist.length})
+                        </div>
+                        {cardChecklist.slice(0, 5).map((ci) => (
+                          <div
+                            key={ci.sync_id}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleToggleCardChecklistItem(item, ci.sync_id);
+                            }}
+                            className="flex items-center gap-1.5 text-xs hover:opacity-90"
+                          >
+                            <span
+                              className={`w-3.5 h-3.5 rounded border flex items-center justify-center shrink-0 ${
+                                ci.is_checked
+                                  ? "bg-emerald-600 border-emerald-500 text-white"
+                                  : light
+                                  ? "border-slate-500"
+                                  : "border-slate-400"
+                              }`}
+                            >
+                              {ci.is_checked && <Check className="w-2.5 h-2.5" />}
+                            </span>
+                            <span
+                              className={`truncate ${
+                                ci.is_checked ? "line-through opacity-60" : ""
+                              }`}
+                            >
+                              {ci.text}
+                            </span>
+                          </div>
+                        ))}
+                        {cardChecklist.length > 5 && (
+                          <div className="text-[10px] opacity-70">
+                            +{cardChecklist.length - 5} item(ns)
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
                 </div>
 
-                {item.tag && (
-                  <div>
-                    <span
-                      className="text-[11px] px-2 py-0.5 rounded-md text-white font-medium"
-                      style={{ backgroundColor: getTagColor(tags, item.tag, "L") }}
-                    >
-                      {item.tag}
-                    </span>
-                  </div>
-                )}
+                {item.tag && (() => {
+                  const tagBg = getTagColor(tags, item.tag, "L");
+                  return (
+                    <div>
+                      <span
+                        className="text-[11px] px-2 py-0.5 rounded-md font-medium"
+                        style={{ backgroundColor: tagBg, color: getContrastTextColor(tagBg) }}
+                      >
+                        {item.tag}
+                      </span>
+                    </div>
+                  );
+                })()}
               </div>
             );
           })}
@@ -509,6 +674,18 @@ export default function ListsView({
                 </button>
                 <button
                   type="button"
+                  onClick={() =>
+                    editor?.chain().focus().toggleHeading({ level: 3 }).run()
+                  }
+                  className={`p-1.5 rounded-lg hover:bg-black/10 ${
+                    editor?.isActive("heading", { level: 3 }) ? "bg-black/20" : ""
+                  }`}
+                  title="Subtítulo H3"
+                >
+                  <Heading3 className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
                   onClick={() => editor?.chain().focus().toggleBulletList().run()}
                   className={`p-1.5 rounded-lg hover:bg-black/10 ${
                     editor?.isActive("bulletList") ? "bg-black/20" : ""
@@ -526,6 +703,45 @@ export default function ListsView({
                   title="Lista numerada"
                 >
                   <ListOrdered className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => editor?.chain().focus().toggleBlockquote().run()}
+                  className={`p-1.5 rounded-lg hover:bg-black/10 ${
+                    editor?.isActive("blockquote") ? "bg-black/20" : ""
+                  }`}
+                  title="Citação / Destaque"
+                >
+                  <Quote className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => editor?.chain().focus().toggleCodeBlock().run()}
+                  className={`p-1.5 rounded-lg hover:bg-black/10 ${
+                    editor?.isActive("codeBlock") ? "bg-black/20" : ""
+                  }`}
+                  title="Bloco de código"
+                >
+                  <Code className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => editor?.chain().focus().setHorizontalRule().run()}
+                  className="p-1.5 rounded-lg hover:bg-black/10"
+                  title="Separador"
+                >
+                  <Minus className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowChecklistSection((s) => !s)}
+                  className={`p-1.5 rounded-lg hover:bg-black/10 flex items-center gap-1 text-xs font-medium ${
+                    showChecklistSection ? "bg-indigo-600/30 ring-1 ring-indigo-400/50" : ""
+                  }`}
+                  title="Checklist estilo Notion"
+                >
+                  <CheckSquare className="w-4 h-4" />
+                  <span className="hidden sm:inline">Checklist</span>
                 </button>
                 <button
                   type="button"
@@ -587,9 +803,138 @@ export default function ListsView({
               </div>
             </div>
 
-            <div className="min-h-[240px] max-h-[380px] overflow-y-auto text-sm leading-relaxed">
+            <div className="min-h-[180px] max-h-[300px] overflow-y-auto text-sm leading-relaxed">
               <EditorContent editor={editor} />
             </div>
+
+            {showChecklistSection && (
+              <div className="rounded-xl border border-current/15 bg-black/10 p-3 space-y-2 max-h-56 overflow-y-auto">
+                <div className="flex items-center justify-between text-xs font-semibold opacity-90">
+                  <span>
+                    Checklist ({checklistItems.filter((c) => c.is_checked).length}/
+                    {checklistItems.length})
+                  </span>
+                  {checklistItems.some((c) => c.is_checked) && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setChecklistItems((prev) => prev.filter((c) => !c.is_checked))
+                      }
+                      className="text-[11px] opacity-75 hover:opacity-100 underline"
+                    >
+                      Limpar concluídos
+                    </button>
+                  )}
+                </div>
+
+                {checklistItems.map((ci, idx) => (
+                  <div key={ci.sync_id} className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setChecklistItems((prev) =>
+                          prev.map((x) =>
+                            x.sync_id === ci.sync_id
+                              ? { ...x, is_checked: !x.is_checked }
+                              : x
+                          )
+                        )
+                      }
+                      className={`w-4 h-4 rounded border flex items-center justify-center shrink-0 ${
+                        ci.is_checked
+                          ? "bg-emerald-600 border-emerald-500 text-white"
+                          : editorLight
+                          ? "border-slate-500"
+                          : "border-slate-400"
+                      }`}
+                    >
+                      {ci.is_checked && <Check className="w-3 h-3" />}
+                    </button>
+                    <input
+                      value={ci.text}
+                      onChange={(e) =>
+                        setChecklistItems((prev) =>
+                          prev.map((x) =>
+                            x.sync_id === ci.sync_id ? { ...x, text: e.target.value } : x
+                          )
+                        )
+                      }
+                      className={`flex-1 bg-transparent text-xs focus:outline-none border-b border-transparent focus:border-indigo-400/50 py-0.5 ${
+                        ci.is_checked ? "line-through opacity-60" : ""
+                      }`}
+                    />
+                    {idx > 0 && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setChecklistItems((prev) => {
+                            const next = [...prev];
+                            [next[idx - 1], next[idx]] = [next[idx], next[idx - 1]];
+                            return next;
+                          })
+                        }
+                        className="p-0.5 opacity-60 hover:opacity-100"
+                        title={t.moveUp}
+                      >
+                        <ArrowUp className="w-3 h-3" />
+                      </button>
+                    )}
+                    {idx < checklistItems.length - 1 && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setChecklistItems((prev) => {
+                            const next = [...prev];
+                            [next[idx], next[idx + 1]] = [next[idx + 1], next[idx]];
+                            return next;
+                          })
+                        }
+                        className="p-0.5 opacity-60 hover:opacity-100"
+                        title={t.moveDown}
+                      >
+                        <ArrowDown className="w-3 h-3" />
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setChecklistItems((prev) =>
+                          prev.filter((x) => x.sync_id !== ci.sync_id)
+                        )
+                      }
+                      className="p-0.5 opacity-60 hover:text-red-400 hover:opacity-100"
+                      title={t.delete}
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  </div>
+                ))}
+
+                <div className="flex items-center gap-2 pt-1">
+                  <input
+                    value={newCheckItem}
+                    onChange={(e) => setNewCheckItem(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        handleAddCheckItems();
+                      }
+                    }}
+                    placeholder="+ Adicionar item à checklist (Enter para guardar)"
+                    className={`flex-1 bg-black/15 rounded-lg px-2.5 py-1.5 text-xs focus:outline-none ${
+                      editorLight ? "placeholder:text-slate-500" : "placeholder:text-slate-400"
+                    }`}
+                  />
+                  <button
+                    type="button"
+                    onClick={handleAddCheckItems}
+                    className="rounded-lg bg-indigo-600 hover:bg-indigo-500 px-2.5 py-1.5 text-xs font-medium text-white"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            )}
 
             <div className="flex items-center justify-between pt-2 border-t border-current/10">
               <div>

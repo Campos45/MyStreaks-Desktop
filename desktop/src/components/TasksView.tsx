@@ -18,6 +18,7 @@ import { DATE_LOCALES, TRANSLATIONS, type LangCode } from "../i18n";
 import type { TagDto, TaskDto } from "../types";
 import { getTagColor } from "../utils/tags";
 import { swapSyncIdOrder } from "../utils/reorder";
+import { buildTaskTimestamps, formatTimeHHmm, getContrastTextColor, toIsoDate } from "../utils/schedule";
 import { useUndoToast } from "../hooks/useUndoToast";
 
 const PRIORITY_BADGE: Record<number, { label: string; cls: string }> = {
@@ -27,15 +28,6 @@ const PRIORITY_BADGE: Record<number, { label: string; cls: string }> = {
   2: { label: "★★ Baixa", cls: "bg-indigo-500/20 text-indigo-300 border-indigo-500/30" },
   1: { label: "★ Mínima", cls: "bg-slate-800 text-slate-300 border-slate-700" },
 };
-
-function toDateTimeLocal(ms: number | null): string {
-  if (!ms) return "";
-  const d = new Date(ms);
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(
-    d.getHours()
-  )}:${pad(d.getMinutes())}`;
-}
 
 export default function TasksView({
   tags,
@@ -62,8 +54,10 @@ export default function TasksView({
   const [priority, setPriority] = useState(3);
   const [tag, setTag] = useState("");
   const [notes, setNotes] = useState("");
-  const [dueDateStr, setDueDateStr] = useState("");
-  const [endDateStr, setEndDateStr] = useState("");
+  const [dueDayStr, setDueDayStr] = useState("");
+  const [hasTime, setHasTime] = useState(false);
+  const [startTimeStr, setStartTimeStr] = useState("09:00");
+  const [endTimeStr, setEndTimeStr] = useState("");
   const [reminderMinsStr, setReminderMinsStr] = useState("");
   const [subtasksText, setSubtasksText] = useState("");
   const [editSubtasks, setEditSubtasks] = useState<
@@ -98,8 +92,10 @@ export default function TasksView({
     setPriority(3);
     setTag("");
     setNotes("");
-    setDueDateStr("");
-    setEndDateStr("");
+    setDueDayStr("");
+    setHasTime(false);
+    setStartTimeStr("09:00");
+    setEndTimeStr("");
     setReminderMinsStr("");
     setSubtasksText("");
     setEditSubtasks([]);
@@ -112,8 +108,24 @@ export default function TasksView({
     setPriority(Math.min(5, Math.max(1, task.priority || 3)));
     setTag(task.tag ?? "");
     setNotes(task.notes ?? "");
-    setDueDateStr(toDateTimeLocal(task.due_date));
-    setEndDateStr(toDateTimeLocal(task.end_date));
+    if (task.due_date) {
+      const targetDayMs = task.end_date ?? task.due_date;
+      setDueDayStr(toIsoDate(new Date(targetDayMs)));
+      if (task.is_all_day) {
+        setHasTime(false);
+        setStartTimeStr("09:00");
+        setEndTimeStr("");
+      } else {
+        setHasTime(true);
+        setStartTimeStr(formatTimeHHmm(task.due_date));
+        setEndTimeStr(task.end_date ? formatTimeHHmm(task.end_date) : "");
+      }
+    } else {
+      setDueDayStr("");
+      setHasTime(false);
+      setStartTimeStr("09:00");
+      setEndTimeStr("");
+    }
     setReminderMinsStr(
       task.reminder_minutes_before !== null && task.reminder_minutes_before !== undefined
         ? String(task.reminder_minutes_before)
@@ -133,14 +145,15 @@ export default function TasksView({
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!name.trim()) return;
-    const dueMs = dueDateStr ? new Date(dueDateStr).getTime() : null;
-    const endMs = endDateStr ? new Date(endDateStr).getTime() : null;
-    if (dueMs !== null && endMs !== null && endMs < dueMs) {
-      setErrorMsg("A data/hora de fim não pode ser anterior ao início.");
+    const built = buildTaskTimestamps(dueDayStr, hasTime, startTimeStr, endTimeStr);
+    if (built.error) {
+      setErrorMsg(built.error);
       return;
     }
     const parsedReminder =
-      reminderMinsStr.trim() === "" ? null : Math.max(0, Number(reminderMinsStr));
+      built.isAllDay || reminderMinsStr.trim() === ""
+        ? null
+        : Math.max(0, Number(reminderMinsStr));
 
     if (editingTask) {
       await invoke("update_task", {
@@ -150,9 +163,10 @@ export default function TasksView({
           priority,
           tag: tag.trim() || null,
           notes: notes.trim() || null,
-          due_date: dueMs,
-          end_date: endMs,
+          due_date: built.dueMs,
+          end_date: built.endMs,
           reminder_minutes_before: parsedReminder,
+          is_all_day: built.isAllDay,
           subtasks: editSubtasks.filter((s) => s.name.trim().length > 0),
         },
       });
@@ -168,9 +182,10 @@ export default function TasksView({
           priority,
           tag: tag.trim() || null,
           notes: notes.trim() || null,
-          due_date: dueMs,
-          end_date: endMs,
+          due_date: built.dueMs,
+          end_date: built.endMs,
           reminder_minutes_before: parsedReminder,
+          is_all_day: built.isAllDay,
           subtasks,
         },
       });
@@ -382,23 +397,31 @@ export default function TasksView({
                 <span className={`text-[11px] px-2 py-0.5 rounded-md border ${badge.cls}`}>
                   {badge.label}
                 </span>
-                {task.tag && (
-                  <span
-                    className="text-[11px] px-2 py-0.5 rounded-md text-white font-medium"
-                    style={{ backgroundColor: getTagColor(tags, task.tag, "T") }}
-                  >
-                    {task.tag}
-                  </span>
-                )}
+                {task.tag && (() => {
+                  const tagBg = getTagColor(tags, task.tag, "T");
+                  return (
+                    <span
+                      className="text-[11px] px-2 py-0.5 rounded-md font-medium"
+                      style={{ backgroundColor: tagBg, color: getContrastTextColor(tagBg) }}
+                    >
+                      {task.tag}
+                    </span>
+                  );
+                })()}
                 {task.due_date && (
                   <span className="text-[11px] text-slate-400">
                     📅{" "}
-                    {new Date(task.due_date).toLocaleString(DATE_LOCALES[lang], {
-                      day: "2-digit",
-                      month: "short",
-                      hour: "2-digit",
-                      minute: "2-digit",
-                    })}
+                    {task.is_all_day
+                      ? new Date(task.due_date).toLocaleDateString(DATE_LOCALES[lang], {
+                          day: "2-digit",
+                          month: "short",
+                        }) + " (Dia todo)"
+                      : `${new Date(task.due_date).toLocaleString(DATE_LOCALES[lang], {
+                          day: "2-digit",
+                          month: "short",
+                          hour: "2-digit",
+                          minute: "2-digit",
+                        })}${task.end_date ? ` – ${formatTimeHHmm(task.end_date)}` : ""}`}
                   </span>
                 )}
               </div>
@@ -718,44 +741,95 @@ export default function TasksView({
               </div>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div>
-                <label className="block text-xs text-slate-300 mb-1">
-                  Data & Hora limite (opcional)
+            <div className="space-y-3 rounded-xl border border-slate-800 bg-slate-950/60 p-3">
+              <div className="flex items-center justify-between gap-2">
+                <label className="block text-xs font-medium text-slate-300">
+                  Associar a um dia (opcional)
                 </label>
-                <input
-                  type="datetime-local"
-                  value={dueDateStr}
-                  onChange={(e) => setDueDateStr(e.target.value)}
-                  className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-xs text-white"
-                />
+                {dueDayStr && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDueDayStr("");
+                      setHasTime(false);
+                      setEndTimeStr("");
+                    }}
+                    className="text-[11px] text-slate-400 hover:text-indigo-400"
+                  >
+                    Limpar dia
+                  </button>
+                )}
               </div>
-              <div>
-                <label className="block text-xs text-slate-300 mb-1">
-                  {t.endDateOptional}
-                </label>
-                <input
-                  type="datetime-local"
-                  value={endDateStr}
-                  onChange={(e) => setEndDateStr(e.target.value)}
-                  className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-xs text-white"
-                />
-              </div>
-            </div>
-
-            <div>
-              <label className="block text-xs text-slate-300 mb-1">
-                {t.reminderMinutes}
-              </label>
               <input
-                type="number"
-                min={0}
-                max={1440}
-                value={reminderMinsStr}
-                onChange={(e) => setReminderMinsStr(e.target.value)}
-                placeholder="Ex: 15 (vazio = sem aviso)"
+                type="date"
+                value={dueDayStr}
+                onChange={(e) => {
+                  setDueDayStr(e.target.value);
+                  if (!e.target.value) {
+                    setHasTime(false);
+                    setEndTimeStr("");
+                  }
+                }}
                 className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-xs text-white"
               />
+
+              {dueDayStr && (
+                <div className="space-y-2.5 pt-1 border-t border-slate-800/80">
+                  <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={hasTime}
+                      onChange={(e) => {
+                        setHasTime(e.target.checked);
+                        if (e.target.checked && !startTimeStr) setStartTimeStr("09:00");
+                      }}
+                      className="rounded border-slate-700 bg-slate-900"
+                    />
+                    Associar hora de início e fim (opcional — mostra também na Semana)
+                  </label>
+
+                  {hasTime && (
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                      <div>
+                        <label className="block text-[11px] text-slate-400 mb-1">
+                          Hora de início
+                        </label>
+                        <input
+                          type="time"
+                          value={startTimeStr}
+                          onChange={(e) => setStartTimeStr(e.target.value)}
+                          className="w-full rounded-xl bg-slate-950 border border-slate-800 px-2.5 py-1.5 text-xs text-white"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] text-slate-400 mb-1">
+                          Hora de fim (opc.)
+                        </label>
+                        <input
+                          type="time"
+                          value={endTimeStr}
+                          onChange={(e) => setEndTimeStr(e.target.value)}
+                          className="w-full rounded-xl bg-slate-950 border border-slate-800 px-2.5 py-1.5 text-xs text-white"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] text-slate-400 mb-1">
+                          {t.reminderMinutes}
+                        </label>
+                        <input
+                          type="number"
+                          min={0}
+                          max={1440}
+                          value={reminderMinsStr}
+                          onChange={(e) => setReminderMinsStr(e.target.value)}
+                          placeholder="15"
+                          className="w-full rounded-xl bg-slate-950 border border-slate-800 px-2.5 py-1.5 text-xs text-white"
+                        />
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
 
             <div>

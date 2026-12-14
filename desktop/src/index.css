@@ -10,6 +10,8 @@ html:not(.dark) .bg-slate-950 {
 }
 
 html:not(.dark) .bg-slate-900,
+html:not(.dark) .bg-slate-900\/95,
+html:not(.dark) .bg-slate-900\/90,
 html:not(.dark) .bg-slate-900\/80,
 html:not(.dark) .bg-slate-900\/70,
 html:not(.dark) .bg-slate-900\/60,
@@ -21,12 +23,26 @@ html:not(.dark) .bg-slate-900\/40 {
 html:not(.dark) .bg-slate-950\/60,
 html:not(.dark) .bg-slate-950\/50,
 html:not(.dark) .bg-slate-950\/40,
-html:not(.dark) .bg-slate-800 {
+html:not(.dark) .bg-slate-800,
+html:not(.dark) .bg-slate-800\/80,
+html:not(.dark) .bg-slate-800\/70,
+html:not(.dark) .bg-slate-800\/60 {
   background-color: #f1f5f9;
+}
+
+html:not(.dark) .bg-slate-700,
+html:not(.dark) .hover\:bg-slate-700:hover {
+  background-color: #cbd5e1;
+}
+
+html:not(.dark) .hover\:bg-slate-800:hover,
+html:not(.dark) .hover\:bg-slate-800\/70:hover {
+  background-color: #e2e8f0;
 }
 
 html:not(.dark) .border-slate-800,
 html:not(.dark) .border-slate-800\/80,
+html:not(.dark) .border-slate-800\/70,
 html:not(.dark) .border-slate-700 {
   border-color: #cbd5e1;
 }
@@ -37,11 +53,17 @@ html:not(.dark) .text-slate-200 {
   color: #0f172a;
 }
 
+html:not(.dark) .hover\:text-white:hover:not([class*="bg-indigo-"]):not([class*="bg-orange-"]):not([class*="bg-emerald-"]):not([class*="bg-amber-"]):not([class*="bg-red-"]):not([class*="bg-sky-"]):not([class*="bg-violet-"]):not([class*="bg-blue-"]):not([class*="bg-rose-"]):not([style*="background-color"]),
+html:not(.dark) .hover\:text-slate-100:hover {
+  color: #0f172a;
+}
+
 /* Preserve light text inside dark note cards & colored badges in Light Mode */
 html:not(.dark) .note-card-dark,
 html:not(.dark) .note-card-dark h3,
 html:not(.dark) .note-card-dark input,
-html:not(.dark) .note-card-dark .ProseMirror {
+html:not(.dark) .note-card-dark .ProseMirror,
+html:not(.dark) .note-card-dark .text-white {
   color: #f8fafc;
 }
 html:not(.dark) .note-card-dark .text-slate-300,
@@ -75,13 +97,18 @@ html:not(.dark) .text-amber-200,
 html:not(.dark) .text-amber-300 {
   color: #92400e;
 }
+html:not(.dark) .text-orange-200,
+html:not(.dark) .text-orange-300 {
+  color: #9a3412;
+}
 html:not(.dark) .text-emerald-300,
 html:not(.dark) .text-emerald-400 {
   color: #065f46;
 }
 
 html:not(.dark) .text-slate-300,
-html:not(.dark) .text-slate-400 {
+html:not(.dark) .text-slate-400,
+html:not(.dark) .text-slate-500 {
   color: #475569;
 }
 
@@ -93,10 +120,10 @@ html:not(.dark) textarea {
   border-color: #cbd5e1;
 }
 
-/* TipTap rich editor base styling */
+/* TipTap rich editor base styling (Notion-like blocks) */
 .ProseMirror {
   outline: none;
-  min-height: 220px;
+  min-height: 180px;
 }
 
 .ProseMirror h1 {
@@ -111,6 +138,12 @@ html:not(.dark) textarea {
   margin-bottom: 0.4rem;
 }
 
+.ProseMirror h3 {
+  font-size: 1.075rem;
+  font-weight: 600;
+  margin-bottom: 0.35rem;
+}
+
 .ProseMirror ul {
   list-style-type: disc;
   padding-left: 1.5rem;
@@ -119,4 +152,30 @@ html:not(.dark) textarea {
 .ProseMirror ol {
   list-style-type: decimal;
   padding-left: 1.5rem;
+}
+
+.ProseMirror blockquote {
+  border-left: 3px solid #6366f1;
+  padding-left: 0.85rem;
+  margin: 0.45rem 0;
+  opacity: 0.9;
+  font-style: italic;
+}
+
+.ProseMirror pre {
+  background: rgba(15, 23, 42, 0.55);
+  color: #e2e8f0;
+  border-radius: 0.5rem;
+  padding: 0.65rem 0.8rem;
+  font-family: ui-monospace, monospace;
+  font-size: 0.8rem;
+  overflow-x: auto;
+  margin: 0.4rem 0;
+}
+
+.ProseMirror hr {
+  border: 0;
+  border-top: 1px solid currentColor;
+  opacity: 0.2;
+  margin: 0.75rem 0;
 }

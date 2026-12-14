@@ -1000,7 +1000,7 @@ fn read_local_entity_json_with_subs(
         "task" => {
             let mut stmt = conn
                 .prepare(
-                    "SELECT name, is_completed, completion_date, priority, tag, order_index, notes, due_date, end_date, reminder_minutes_before, recurrence_id, is_archived, completion_note, updated_at, deleted_at, base_revision
+                    "SELECT name, is_completed, completion_date, priority, tag, order_index, notes, due_date, end_date, reminder_minutes_before, recurrence_id, is_archived, completion_note, is_all_day, updated_at, deleted_at, base_revision
                      FROM tasks WHERE sync_id = ?1",
                 )
                 .map_err(|e| e.to_string())?;
@@ -1021,8 +1021,9 @@ fn read_local_entity_json_with_subs(
                         "recurrence_id": r.get::<_, Option<String>>(10)?,
                         "is_archived": r.get::<_, i32>(11)? != 0,
                         "completion_note": r.get::<_, Option<String>>(12)?,
+                        "is_all_day": r.get::<_, i32>(13)? != 0,
                     });
-                    Ok((v, r.get::<_, i64>(13)?, r.get::<_, Option<i64>>(14)?, r.get::<_, i64>(15)?))
+                    Ok((v, r.get::<_, i64>(14)?, r.get::<_, Option<i64>>(15)?, r.get::<_, i64>(16)?))
                 })
                 .map_err(|e| e.to_string())?;
             let mut res = rows.next().transpose().map_err(|e| e.to_string())?;
@@ -1059,7 +1060,7 @@ fn read_local_entity_json_with_subs(
         "list" => {
             let mut stmt = conn
                 .prepare(
-                    "SELECT name, content, tag, background_color, is_pinned, order_index, is_archived, updated_at, deleted_at, base_revision
+                    "SELECT name, content, tag, background_color, is_pinned, order_index, is_archived, checklist_json, updated_at, deleted_at, base_revision
                      FROM lists WHERE sync_id = ?1",
                 )
                 .map_err(|e| e.to_string())?;
@@ -1074,8 +1075,9 @@ fn read_local_entity_json_with_subs(
                         "is_pinned": r.get::<_, i32>(4)? != 0,
                         "order_index": r.get::<_, i32>(5)?,
                         "is_archived": r.get::<_, i32>(6)? != 0,
+                        "checklist_json": r.get::<_, String>(7)?,
                     });
-                    Ok((v, r.get::<_, i64>(7)?, r.get::<_, Option<i64>>(8)?, r.get::<_, i64>(9)?))
+                    Ok((v, r.get::<_, i64>(8)?, r.get::<_, Option<i64>>(9)?, r.get::<_, i64>(10)?))
                 })
                 .map_err(|e| e.to_string())?;
             Ok(rows.next().transpose().map_err(|e| e.to_string())?)
@@ -1167,8 +1169,8 @@ fn apply_remote_entity_json(
         "task" => {
             let priority = (v["priority"].as_i64().unwrap_or(3) as i32).clamp(1, 5);
             conn.execute(
-                "INSERT INTO tasks (sync_id, name, is_completed, completion_date, priority, tag, order_index, notes, due_date, end_date, reminder_minutes_before, recurrence_id, is_archived, completion_note, updated_at, deleted_at, base_revision, is_dirty)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, 0)
+                "INSERT INTO tasks (sync_id, name, is_completed, completion_date, priority, tag, order_index, notes, due_date, end_date, reminder_minutes_before, recurrence_id, is_archived, completion_note, is_all_day, updated_at, deleted_at, base_revision, is_dirty)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, 0)
                  ON CONFLICT(sync_id) DO UPDATE SET
                     name = excluded.name, is_completed = excluded.is_completed,
                     completion_date = excluded.completion_date, priority = excluded.priority,
@@ -1176,6 +1178,7 @@ fn apply_remote_entity_json(
                     due_date = excluded.due_date, end_date = excluded.end_date,
                     reminder_minutes_before = excluded.reminder_minutes_before, recurrence_id = excluded.recurrence_id,
                     is_archived = excluded.is_archived, completion_note = excluded.completion_note,
+                    is_all_day = excluded.is_all_day,
                     updated_at = excluded.updated_at, deleted_at = excluded.deleted_at,
                     base_revision = excluded.base_revision, is_dirty = 0",
                 params![
@@ -1193,6 +1196,7 @@ fn apply_remote_entity_json(
                     v["recurrence_id"].as_str(),
                     v["is_archived"].as_bool().unwrap_or(false) as i32,
                     v["completion_note"].as_str(),
+                    v["is_all_day"].as_bool().unwrap_or(false) as i32,
                     updated_at,
                     deleted_at,
                     revision
@@ -1238,12 +1242,13 @@ fn apply_remote_entity_json(
         }
         "list" => {
             conn.execute(
-                "INSERT INTO lists (sync_id, name, content, tag, background_color, is_pinned, order_index, is_archived, updated_at, deleted_at, base_revision, is_dirty)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0)
+                "INSERT INTO lists (sync_id, name, content, tag, background_color, is_pinned, order_index, is_archived, checklist_json, updated_at, deleted_at, base_revision, is_dirty)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 0)
                  ON CONFLICT(sync_id) DO UPDATE SET
                     name = excluded.name, content = excluded.content, tag = excluded.tag,
                     background_color = excluded.background_color, is_pinned = excluded.is_pinned,
                     order_index = excluded.order_index, is_archived = excluded.is_archived,
+                    checklist_json = excluded.checklist_json,
                     updated_at = excluded.updated_at, deleted_at = excluded.deleted_at,
                     base_revision = excluded.base_revision, is_dirty = 0",
                 params![
@@ -1255,6 +1260,7 @@ fn apply_remote_entity_json(
                     v["is_pinned"].as_bool().unwrap_or(false) as i32,
                     v["order_index"].as_i64().unwrap_or(0) as i32,
                     v["is_archived"].as_bool().unwrap_or(false) as i32,
+                    v["checklist_json"].as_str().unwrap_or("[]"),
                     updated_at,
                     deleted_at,
                     revision
@@ -1443,6 +1449,26 @@ fn normalized_subtasks(v: &Value) -> Vec<(i64, String, bool)> {
     subs
 }
 
+fn normalized_checklist(v: &Value) -> Vec<(i64, String, bool)> {
+    let raw = v.get("checklist_json").and_then(|x| x.as_str()).unwrap_or("[]");
+    let parsed: Vec<Value> = serde_json::from_str(raw).unwrap_or_default();
+    let mut items: Vec<(i64, String, bool)> = parsed
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, item)| {
+            let text = item.get("text")?.as_str()?.trim().to_string();
+            if text.is_empty() {
+                return None;
+            }
+            let checked = item.get("is_checked").and_then(|x| x.as_bool()).unwrap_or(false);
+            let order = item.get("order_index").and_then(|x| x.as_i64()).unwrap_or(idx as i64);
+            Some((order, text, checked))
+        })
+        .collect();
+    items.sort();
+    items
+}
+
 /// Compares two decrypted entity payloads semantically, ignoring transport/derived
 /// noise (`sync_id`, `history_json`, blank vs null optional strings, array ordering).
 fn entities_semantically_equal(
@@ -1486,8 +1512,11 @@ fn entities_semantically_equal(
                 && opt_str_norm(local_val, "notes") == opt_str_norm(remote_val, "notes")
                 && local_val["due_date"].as_i64() == remote_val["due_date"].as_i64()
                 && local_val["end_date"].as_i64() == remote_val["end_date"].as_i64()
-                && local_val["reminder_minutes_before"].as_i64()
-                    == remote_val["reminder_minutes_before"].as_i64()
+                && local_val["is_all_day"].as_bool().unwrap_or(false)
+                    == remote_val["is_all_day"].as_bool().unwrap_or(false)
+                && (local_val["is_all_day"].as_bool().unwrap_or(false)
+                    || local_val["reminder_minutes_before"].as_i64()
+                        == remote_val["reminder_minutes_before"].as_i64())
                 && opt_str_norm(local_val, "recurrence_id")
                     == opt_str_norm(remote_val, "recurrence_id")
                 && local_val["is_archived"].as_bool().unwrap_or(false)
@@ -1511,6 +1540,7 @@ fn entities_semantically_equal(
                     == remote_val["order_index"].as_i64().unwrap_or(0)
                 && local_val["is_archived"].as_bool().unwrap_or(false)
                     == remote_val["is_archived"].as_bool().unwrap_or(false)
+                && normalized_checklist(local_val) == normalized_checklist(remote_val)
         }
         "tag" => {
             local_val["name"].as_str().unwrap_or("") == remote_val["name"].as_str().unwrap_or("")
@@ -2808,7 +2838,7 @@ pub fn get_sync_conflicts(conn: &Connection) -> Result<Vec<SyncConflictDto>, Str
              FROM sync_conflicts WHERE resolved = 0 ORDER BY id ASC",
         )
         .map_err(|e| e.to_string())?;
-    let rows = stmt
+    let rows: Vec<SyncConflictDto> = stmt
         .query_map([], |r| {
             Ok(SyncConflictDto {
                 id: r.get(0)?,
@@ -2821,8 +2851,49 @@ pub fn get_sync_conflicts(conn: &Connection) -> Result<Vec<SyncConflictDto>, Str
                 created_at: r.get(7)?,
             })
         })
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())?;
-    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+
+    let mut stale_ids = Vec::new();
+    let mut remaining = Vec::with_capacity(rows.len());
+    for c in rows {
+        let is_equal = (|| -> Option<bool> {
+            let local_str = c.local_value.as_deref()?;
+            let remote_str = c.remote_value.as_deref()?;
+            let local_val: Value = serde_json::from_str(local_str).ok()?;
+            let wrapper: Value = serde_json::from_str(remote_str).ok()?;
+            let remote_val = wrapper.get("entity")?;
+            let remote_deleted = wrapper.get("deleted_at").and_then(|v| v.as_i64());
+            let local_deleted = read_local_entity_json(conn, &c.entity_type, &c.entity_sync_id)
+                .ok()
+                .flatten()
+                .and_then(|(_, _, da, _)| da);
+            Some(entities_semantically_equal(
+                &c.entity_type,
+                &local_val,
+                local_deleted,
+                remote_val,
+                remote_deleted,
+            ))
+        })()
+        .unwrap_or(false);
+
+        if is_equal {
+            stale_ids.push(c.id);
+        } else {
+            remaining.push(c);
+        }
+    }
+
+    for cid in stale_ids {
+        let _ = conn.execute(
+            "UPDATE sync_conflicts SET resolved = 1 WHERE id = ?1",
+            params![cid],
+        );
+    }
+
+    Ok(remaining)
 }
 
 fn merge_streak_dates_json(local_val: &Value, remote_val: &Value) -> Value {
@@ -3774,5 +3845,49 @@ mod tests {
             .unwrap();
         assert_eq!(base_rev, 12);
         assert_eq!(dirty, 0);
+    }
+
+    #[test]
+    fn get_sync_conflicts_auto_resolves_legacy_semantically_equal_entries() {
+        let db = setup_mem_db();
+        db.conn
+            .execute(
+                "INSERT INTO lists (sync_id, name, content, is_pinned, order_index, is_archived, checklist_json, updated_at, base_revision, is_dirty)
+                 VALUES ('l-legacy', 'Compras', '<p>Lista</p>', 1, 0, 0, '[{\"sync_id\":\"c1\",\"text\":\"Leite\",\"is_checked\":true,\"order_index\":0}]', 9000, 4, 1)",
+                [],
+            )
+            .unwrap();
+        let (local_val, _, _, _) = read_local_entity_json(&db.conn, "list", "l-legacy")
+            .unwrap()
+            .unwrap();
+        let remote_wrapper = serde_json::json!({
+            "entity": local_val,
+            "revision": 5,
+            "updated_at": 9100,
+            "deleted_at": null
+        });
+        upsert_conflict(
+            &db.conn,
+            "list",
+            "l-legacy",
+            "rev:5",
+            "legacy equal",
+            Some(&local_val.to_string()),
+            &remote_wrapper.to_string(),
+            9200,
+        )
+        .unwrap();
+
+        let visible = get_sync_conflicts(&db.conn).unwrap();
+        assert_eq!(visible.len(), 0);
+        let unresolved_count: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sync_conflicts WHERE resolved = 0",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(unresolved_count, 0);
     }
 }

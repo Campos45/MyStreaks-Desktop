@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import {
   ChevronLeft,
   ChevronRight,
+  ChevronDown,
   Plus,
   Check,
   Trash2,
@@ -10,10 +11,17 @@ import {
   X,
   Pencil,
   RotateCcw,
+  Flame,
 } from "lucide-react";
 import { DATE_LOCALES, TRANSLATIONS, type LangCode } from "../i18n";
-import type { TagDto, TaskDto } from "../types";
+import type { StreakDto, TagDto, TaskDto } from "../types";
 import { getTagColor } from "../utils/tags";
+import {
+  formatTimeHHmm,
+  getContrastTextColor,
+  isStreakPendingOnDay,
+  toIsoDate,
+} from "../utils/schedule";
 import { useUndoToast } from "../hooks/useUndoToast";
 
 function getMonday(d: Date): Date {
@@ -51,11 +59,14 @@ export default function WeekView({
   const t = TRANSLATIONS[lang];
   const [weekStart, setWeekStart] = useState<Date>(() => getMonday(new Date()));
   const [activities, setActivities] = useState<TaskDto[]>([]);
+  const [streaks, setStreaks] = useState<StreakDto[]>([]);
+  const [expandedAllDay, setExpandedAllDay] = useState<Record<string, boolean>>({});
   const [showModal, setShowModal] = useState(false);
   const [editingItem, setEditingItem] = useState<TaskDto | null>(null);
 
   const [selectedDayIdx, setSelectedDayIdx] = useState(0);
   const [name, setName] = useState("");
+  const [hasTime, setHasTime] = useState(true);
   const [startTime, setStartTime] = useState("09:00");
   const [endTime, setEndTime] = useState("10:00");
   const [priority, setPriority] = useState(3);
@@ -99,11 +110,15 @@ export default function WeekView({
       999
     ).getTime();
 
-    const data = await invoke<TaskDto[]>("get_tasks_in_range", {
-      startMs,
-      endMs,
-    });
+    const [data, activeStreaks] = await Promise.all([
+      invoke<TaskDto[]>("get_tasks_in_range", {
+        startMs,
+        endMs,
+      }),
+      invoke<StreakDto[]>("get_streaks", { includeArchived: false }),
+    ]);
     setActivities(data);
+    setStreaks(activeStreaks);
   };
 
   useEffect(() => {
@@ -113,8 +128,9 @@ export default function WeekView({
   const activitiesByDayKey = useMemo(() => {
     const map = new Map<string, TaskDto[]>();
     for (const a of activities) {
-      if (!a.due_date) continue;
-      const d = new Date(a.due_date);
+      const targetMs = a.end_date ?? a.due_date;
+      if (!targetMs) continue;
+      const d = new Date(targetMs);
       const key = `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
       const list = map.get(key) ?? [];
       list.push(a);
@@ -129,6 +145,7 @@ export default function WeekView({
     setRepeatDays([dayIdx]);
     setRepeatWeeks(1);
     setName("");
+    setHasTime(true);
     setStartTime("09:00");
     setEndTime("10:00");
     setPriority(3);
@@ -139,11 +156,21 @@ export default function WeekView({
     setShowModal(true);
   };
 
-  const openEditModal = (item: TaskDto) => {
+  const openEditModal = (item: TaskDto, forceTimed = false) => {
     setEditingItem(item);
     setName(item.name);
-    setStartTime(item.due_date ? formatTime(item.due_date) : "09:00");
-    setEndTime(item.end_date ? formatTime(item.end_date) : "10:00");
+    const shouldUseTime = forceTimed || !item.is_all_day;
+    setHasTime(shouldUseTime);
+    setStartTime(
+      !item.is_all_day && item.due_date ? formatTimeHHmm(item.due_date) : "09:00"
+    );
+    setEndTime(
+      !item.is_all_day && item.end_date
+        ? formatTimeHHmm(item.end_date)
+        : forceTimed
+        ? "10:00"
+        : ""
+    );
     setPriority(Math.min(5, Math.max(1, item.priority || 3)));
     setTag(item.tag ?? "");
     setNotes(item.notes ?? "");
@@ -152,39 +179,63 @@ export default function WeekView({
     setShowModal(true);
   };
 
+  const handleToggleStreakToday = async (streak: StreakDto, day: Date) => {
+    try {
+      await invoke("toggle_streak_date", {
+        syncId: streak.sync_id,
+        dateIso: toIsoDate(day),
+      });
+      await loadActivities();
+    } catch (err) {
+      setError(String(err));
+    }
+  };
+
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!name.trim()) return;
-    if (endTime < startTime) {
+    if (hasTime && endTime.trim() && endTime < startTime) {
       setError("A hora de fim não pode ser anterior à hora de início.");
       return;
     }
 
-    const [sh, sm] = startTime.split(":").map(Number);
-    const [eh, em] = endTime.split(":").map(Number);
+    const [sh, sm] = (startTime || "09:00").split(":").map(Number);
+    const hasEnd = hasTime && endTime.trim().length > 0;
+    const [eh, em] = (hasEnd ? endTime : "00:00").split(":").map(Number);
 
     if (editingItem) {
-      const baseDay = editingItem.due_date
-        ? new Date(editingItem.due_date)
-        : new Date();
-      const due = new Date(
-        baseDay.getFullYear(),
-        baseDay.getMonth(),
-        baseDay.getDate(),
-        sh,
-        sm,
-        0,
-        0
-      ).getTime();
-      const end = new Date(
-        baseDay.getFullYear(),
-        baseDay.getMonth(),
-        baseDay.getDate(),
-        eh,
-        em,
-        0,
-        0
-      ).getTime();
+      const targetMs = editingItem.end_date ?? editingItem.due_date;
+      const baseDay = targetMs ? new Date(targetMs) : new Date();
+      const due = hasTime
+        ? new Date(
+            baseDay.getFullYear(),
+            baseDay.getMonth(),
+            baseDay.getDate(),
+            sh,
+            sm,
+            0,
+            0
+          ).getTime()
+        : new Date(
+            baseDay.getFullYear(),
+            baseDay.getMonth(),
+            baseDay.getDate(),
+            23,
+            59,
+            59,
+            999
+          ).getTime();
+      const end = hasEnd
+        ? new Date(
+            baseDay.getFullYear(),
+            baseDay.getMonth(),
+            baseDay.getDate(),
+            eh,
+            em,
+            0,
+            0
+          ).getTime()
+        : null;
       await invoke("update_task", {
         input: {
           sync_id: editingItem.sync_id,
@@ -194,7 +245,8 @@ export default function WeekView({
           notes: notes.trim() || null,
           due_date: due,
           end_date: end,
-          reminder_minutes_before: reminderMins,
+          reminder_minutes_before: hasTime ? reminderMins : null,
+          is_all_day: !hasTime,
           subtasks: editingItem.subtasks.map((s) => ({
             sync_id: s.sync_id,
             name: s.name,
@@ -212,33 +264,46 @@ export default function WeekView({
         for (const idx of targetDays) {
           const day = new Date(days[idx]);
           day.setDate(day.getDate() + w * 7);
-          const due = new Date(
-            day.getFullYear(),
-            day.getMonth(),
-            day.getDate(),
-            sh,
-            sm,
-            0,
-            0
-          ).getTime();
-          const end = new Date(
-            day.getFullYear(),
-            day.getMonth(),
-            day.getDate(),
-            eh,
-            em,
-            0,
-            0
-          ).getTime();
+          const due = hasTime
+            ? new Date(
+                day.getFullYear(),
+                day.getMonth(),
+                day.getDate(),
+                sh,
+                sm,
+                0,
+                0
+              ).getTime()
+            : new Date(
+                day.getFullYear(),
+                day.getMonth(),
+                day.getDate(),
+                23,
+                59,
+                59,
+                999
+              ).getTime();
+          const end = hasEnd
+            ? new Date(
+                day.getFullYear(),
+                day.getMonth(),
+                day.getDate(),
+                eh,
+                em,
+                0,
+                0
+              ).getTime()
+            : null;
           items.push({
             name: name.trim(),
             due_date: due,
             end_date: end,
+            reminder_minutes_before: hasTime ? reminderMins : null,
             notes: notes.trim() || null,
-            reminder_minutes_before: reminderMins,
             recurrence_id: recurrenceId,
             priority,
             tag: tag.trim() || null,
+            is_all_day: !hasTime,
           });
         }
       }
@@ -374,6 +439,10 @@ export default function WeekView({
           const isToday = isSameDay(day, today);
           const dayKey = `${day.getFullYear()}-${day.getMonth()}-${day.getDate()}`;
           const dayItems = activitiesByDayKey.get(dayKey) ?? [];
+          const allDayItems = dayItems.filter((a) => a.is_all_day);
+          const timedItems = dayItems.filter((a) => !a.is_all_day);
+          const isAllDayExpanded = expandedAllDay[dayKey] ?? false;
+          const pendingStreaks = streaks.filter((s) => isStreakPendingOnDay(s, day, today));
 
           return (
             <div
@@ -406,8 +475,127 @@ export default function WeekView({
                 </button>
               </div>
 
+              {/* Expandable All-Day / Untimed Tasks Section at Top of Day */}
+              {allDayItems.length > 0 && (
+                <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-2 space-y-1.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setExpandedAllDay((prev) => ({
+                        ...prev,
+                        [dayKey]: !isAllDayExpanded,
+                      }))
+                    }
+                    className="w-full flex items-center justify-between text-[11px] font-semibold text-amber-300"
+                  >
+                    <span>Sem hora ({allDayItems.length})</span>
+                    {isAllDayExpanded ? (
+                      <ChevronDown className="w-3.5 h-3.5" />
+                    ) : (
+                      <ChevronRight className="w-3.5 h-3.5" />
+                    )}
+                  </button>
+                  {isAllDayExpanded && (
+                    <div className="space-y-1.5 pt-1">
+                      {allDayItems.map((item) => (
+                        <div
+                          key={item.sync_id}
+                          className={`rounded-lg border px-2 py-1.5 text-[11px] space-y-1 ${
+                            item.is_completed
+                              ? "border-slate-800 bg-slate-900/40 opacity-60"
+                              : "border-slate-800 bg-slate-900/80"
+                          }`}
+                        >
+                          <div className="flex items-start justify-between gap-1">
+                            <button
+                              type="button"
+                              onClick={() => handleToggle(item)}
+                              className={`mt-0.5 w-3.5 h-3.5 rounded border flex items-center justify-center shrink-0 ${
+                                item.is_completed
+                                  ? "bg-emerald-600 border-emerald-500 text-white"
+                                  : "border-slate-500"
+                              }`}
+                            >
+                              {item.is_completed && <Check className="w-2.5 h-2.5" />}
+                            </button>
+                            <span
+                              className={`flex-1 font-medium truncate ${
+                                item.is_completed
+                                  ? "line-through text-slate-400"
+                                  : "text-white"
+                              }`}
+                            >
+                              {item.name}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteRequest(item)}
+                              className="text-slate-400 hover:text-red-400 shrink-0"
+                              title={t.delete}
+                            >
+                              <Trash2 className="w-3 h-3" />
+                            </button>
+                          </div>
+                          <div className="flex items-center justify-between gap-1">
+                            <button
+                              type="button"
+                              onClick={() => openEditModal(item, true)}
+                              className="inline-flex items-center gap-1 text-[10px] font-medium text-indigo-300 hover:underline"
+                            >
+                              <Clock className="w-2.5 h-2.5" />
+                              Associar hora
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => openEditModal(item, false)}
+                              className="text-[10px] text-slate-400 hover:text-white"
+                            >
+                              {t.edit}
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Pending Streaks for this Day */}
+              {pendingStreaks.length > 0 && (
+                <div className="rounded-xl border border-orange-500/25 bg-orange-500/10 p-2 space-y-1">
+                  <div className="text-[10px] font-semibold uppercase tracking-wide text-orange-300 flex items-center gap-1">
+                    <Flame className="w-3 h-3" />
+                    Streaks por fazer ({pendingStreaks.length})
+                  </div>
+                  <div className="space-y-1">
+                    {pendingStreaks.map((s) => (
+                      <div
+                        key={s.sync_id}
+                        className="flex items-center justify-between gap-1 text-[11px] text-slate-200"
+                      >
+                        <span className="truncate">{s.name}</span>
+                        {isToday ? (
+                          <button
+                            type="button"
+                            onClick={() => handleToggleStreakToday(s, day)}
+                            title="Marcar streak como feita hoje"
+                            className="shrink-0 w-4 h-4 rounded border border-orange-400/60 hover:bg-emerald-600 hover:border-emerald-500 flex items-center justify-center text-transparent hover:text-white transition"
+                          >
+                            <Check className="w-3 h-3" />
+                          </button>
+                        ) : (
+                          <span className="text-[9px] text-orange-300/80 shrink-0">
+                            {s.type}
+                          </span>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               <div className="space-y-2 flex-1">
-                {dayItems.map((item) => (
+                {timedItems.map((item) => (
                   <div
                     key={item.sync_id}
                     className={`rounded-xl border p-2.5 text-xs space-y-1.5 transition ${
@@ -460,14 +648,17 @@ export default function WeekView({
                     </div>
                     {(item.tag || item.priority >= 4) && (
                       <div className="flex flex-wrap items-center gap-1">
-                        {item.tag && (
-                          <span
-                            className="text-[10px] px-1.5 py-0.5 rounded text-white font-medium"
-                            style={{ backgroundColor: getTagColor(tags, item.tag, "T") }}
-                          >
-                            {item.tag}
-                          </span>
-                        )}
+                        {item.tag && (() => {
+                          const bg = getTagColor(tags, item.tag, "T");
+                          return (
+                            <span
+                              className="text-[10px] px-1.5 py-0.5 rounded font-medium"
+                              style={{ backgroundColor: bg, color: getContrastTextColor(bg) }}
+                            >
+                              {item.tag}
+                            </span>
+                          );
+                        })()}
                         {item.priority >= 4 && (
                           <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300">
                             P{item.priority}
@@ -573,38 +764,52 @@ export default function WeekView({
               />
             </div>
 
-            <div className="grid grid-cols-3 gap-3">
-              <div>
-                <label className="block text-xs text-slate-300 mb-1">Início</label>
+            <div className="space-y-2.5 rounded-xl border border-slate-800 bg-slate-950/60 p-3">
+              <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
                 <input
-                  type="time"
-                  value={startTime}
-                  onChange={(e) => setStartTime(e.target.value)}
-                  className="w-full rounded-xl bg-slate-950 border border-slate-800 px-2.5 py-2 text-sm text-white"
+                  type="checkbox"
+                  checked={hasTime}
+                  onChange={(e) => setHasTime(e.target.checked)}
+                  className="rounded border-slate-700 bg-slate-900"
                 />
-              </div>
-              <div>
-                <label className="block text-xs text-slate-300 mb-1">Fim</label>
-                <input
-                  type="time"
-                  value={endTime}
-                  onChange={(e) => setEndTime(e.target.value)}
-                  className="w-full rounded-xl bg-slate-950 border border-slate-800 px-2.5 py-2 text-sm text-white"
-                />
-              </div>
-              <div>
-                <label className="block text-xs text-slate-300 mb-1">
-                  Aviso (min)
-                </label>
-                <input
-                  type="number"
-                  min={0}
-                  max={120}
-                  value={reminderMins}
-                  onChange={(e) => setReminderMins(Number(e.target.value))}
-                  className="w-full rounded-xl bg-slate-950 border border-slate-800 px-2.5 py-2 text-sm text-white"
-                />
-              </div>
+                Definir horário (opcional — desmarca para deixar em "Sem hora")
+              </label>
+
+              {hasTime && (
+                <div className="grid grid-cols-3 gap-3">
+                  <div>
+                    <label className="block text-xs text-slate-300 mb-1">Início</label>
+                    <input
+                      type="time"
+                      value={startTime}
+                      onChange={(e) => setStartTime(e.target.value)}
+                      className="w-full rounded-xl bg-slate-950 border border-slate-800 px-2.5 py-2 text-sm text-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs text-slate-300 mb-1">Fim (opc.)</label>
+                    <input
+                      type="time"
+                      value={endTime}
+                      onChange={(e) => setEndTime(e.target.value)}
+                      className="w-full rounded-xl bg-slate-950 border border-slate-800 px-2.5 py-2 text-sm text-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs text-slate-300 mb-1">
+                      Aviso (min)
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={120}
+                      value={reminderMins}
+                      onChange={(e) => setReminderMins(Number(e.target.value))}
+                      className="w-full rounded-xl bg-slate-950 border border-slate-800 px-2.5 py-2 text-sm text-white"
+                    />
+                  </div>
+                </div>
+              )}
             </div>
 
             <div className="grid grid-cols-2 gap-3">

@@ -50,6 +50,7 @@ pub fn open_encrypted_db(db_path: &Path, dek: &[u8; 32]) -> Result<Connection, S
             recurrence_id TEXT,
             is_archived INTEGER NOT NULL DEFAULT 0,
             completion_note TEXT,
+            is_all_day INTEGER NOT NULL DEFAULT 0,
             updated_at INTEGER NOT NULL,
             deleted_at INTEGER,
             base_revision INTEGER NOT NULL DEFAULT 0,
@@ -78,6 +79,7 @@ pub fn open_encrypted_db(db_path: &Path, dek: &[u8; 32]) -> Result<Connection, S
             is_pinned INTEGER NOT NULL DEFAULT 0,
             order_index INTEGER NOT NULL DEFAULT 0,
             is_archived INTEGER NOT NULL DEFAULT 0,
+            checklist_json TEXT NOT NULL DEFAULT '[]',
             updated_at INTEGER NOT NULL,
             deleted_at INTEGER,
             base_revision INTEGER NOT NULL DEFAULT 0,
@@ -161,18 +163,25 @@ pub fn open_encrypted_db(db_path: &Path, dek: &[u8; 32]) -> Result<Connection, S
     )
     .map_err(|e| format!("Schema initialization failed: {e}"))?;
 
-    let has_completion_note: bool = conn
-        .prepare("PRAGMA table_info(tasks)")
+    ensure_column(&conn, "tasks", "completion_note", "TEXT")?;
+    ensure_column(&conn, "tasks", "is_all_day", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_column(&conn, "lists", "checklist_json", "TEXT NOT NULL DEFAULT '[]'")?;
+
+    Ok(conn)
+}
+
+fn ensure_column(conn: &Connection, table: &str, col_name: &str, col_def: &str) -> Result<(), String> {
+    let exists: bool = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
         .map_err(|e| e.to_string())?
         .query_map([], |row| row.get::<_, String>(1))
         .map_err(|e| e.to_string())?
         .filter_map(Result::ok)
-        .any(|col| col == "completion_note");
+        .any(|col| col == col_name);
 
-    if !has_completion_note {
-        conn.execute("ALTER TABLE tasks ADD COLUMN completion_note TEXT;", [])
-            .map_err(|e| format!("Migration completion_note failed: {e}"))?;
+    if !exists {
+        conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {col_name} {col_def};"), [])
+            .map_err(|e| format!("Migration {table}.{col_name} failed: {e}"))?;
     }
-
-    Ok(conn)
+    Ok(())
 }

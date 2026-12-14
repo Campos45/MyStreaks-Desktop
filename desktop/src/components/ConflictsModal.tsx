@@ -39,16 +39,41 @@ function summarizeFields(entityType: string, obj: Record<string, unknown> | null
     if (obj.name) lines.push(`Nome: ${String(obj.name)}`);
     lines.push(`Concluída: ${obj.is_completed ? "Sim" : "Não"}`);
     if (obj.priority !== undefined) lines.push(`Prioridade: ${String(obj.priority)}/5`);
+    if (obj.tag) lines.push(`Tag: ${String(obj.tag)}`);
     if (Array.isArray(obj.subtasks)) lines.push(`Subtarefas: ${obj.subtasks.length}`);
-    if (obj.due_date) lines.push(`Prazo: ${new Date(Number(obj.due_date)).toLocaleDateString()}`);
+    if (obj.due_date) {
+      lines.push(
+        obj.is_all_day
+          ? `Dia: ${new Date(Number(obj.due_date)).toLocaleDateString()}`
+          : `Prazo: ${new Date(Number(obj.due_date)).toLocaleString()}`
+      );
+    }
+    if (obj.end_date) lines.push(`Fim: ${new Date(Number(obj.end_date)).toLocaleString()}`);
+    if (obj.reminder_minutes_before !== undefined && obj.reminder_minutes_before !== null) {
+      lines.push(`Aviso: ${String(obj.reminder_minutes_before)} min`);
+    }
     if (obj.notes) lines.push(`Notas: ${String(obj.notes).slice(0, 60)}`);
+    if (obj.is_archived) lines.push("Arquivada: Sim");
   } else if (entityType === "list") {
     if (obj.name) lines.push(`Título: ${String(obj.name)}`);
     if (typeof obj.content === "string") {
       const text = obj.content.replace(/<[^>]+>/g, " ").trim();
       lines.push(`Conteúdo: ${text.slice(0, 80) || "(vazio)"}`);
     }
+    if (typeof obj.checklist_json === "string") {
+      try {
+        const arr = JSON.parse(obj.checklist_json);
+        if (Array.isArray(arr) && arr.length > 0) {
+          lines.push(`Checklist: ${arr.length} item(ns)`);
+        }
+      } catch {
+        // ignore
+      }
+    }
+    if (obj.tag) lines.push(`Tag: ${String(obj.tag)}`);
+    if (obj.background_color) lines.push(`Cor: ${String(obj.background_color)}`);
     if (obj.is_pinned) lines.push("Fixada: Sim");
+    if (obj.is_archived) lines.push("Arquivada: Sim");
   } else if (entityType === "diary") {
     if (obj.date_iso) lines.push(`Data: ${String(obj.date_iso)}`);
     if (obj.mood) lines.push(`Humor: ${String(obj.mood)}`);
@@ -188,7 +213,7 @@ export default function ConflictsModal({
                       onClick={() => setModes((p) => ({ ...p, [c.id]: "local" }))}
                       className={`px-2.5 py-1 rounded-lg text-xs font-medium transition ${
                         mode === "local"
-                          ? "bg-slate-700 text-white"
+                          ? "bg-slate-700 text-white border border-slate-500"
                           : "bg-slate-900 text-slate-400 hover:text-white"
                       }`}
                     >

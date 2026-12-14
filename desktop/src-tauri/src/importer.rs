@@ -70,6 +70,8 @@ pub struct AndroidTask {
     #[serde(deserialize_with = "de_null_default")]
     pub is_archived: bool,
     pub completion_note: Option<String>,
+    #[serde(deserialize_with = "de_null_default")]
+    pub is_all_day: bool,
 }
 
 #[derive(Debug, Deserialize, Serialize, Default)]
@@ -122,6 +124,7 @@ pub struct AndroidList {
     pub order_index: i32,
     #[serde(deserialize_with = "de_null_default")]
     pub is_archived: bool,
+    pub checklist_json: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Default)]
@@ -298,8 +301,8 @@ pub fn import_backup_json(conn: &mut Connection, raw: &str) -> Result<ImportSumm
                     sync_id, name, is_completed, completion_date, priority,
                     tag, order_index, notes, due_date, end_date,
                     reminder_minutes_before, recurrence_id, is_archived,
-                    completion_note, updated_at, is_dirty
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 1)
+                    completion_note, is_all_day, updated_at, is_dirty
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, 1)
                  ON CONFLICT(sync_id) DO UPDATE SET
                     name = excluded.name,
                     is_completed = excluded.is_completed,
@@ -314,6 +317,7 @@ pub fn import_backup_json(conn: &mut Connection, raw: &str) -> Result<ImportSumm
                     recurrence_id = excluded.recurrence_id,
                     is_archived = excluded.is_archived,
                     completion_note = excluded.completion_note,
+                    is_all_day = excluded.is_all_day,
                     updated_at = excluded.updated_at,
                     deleted_at = NULL,
                     is_dirty = 1",
@@ -332,6 +336,7 @@ pub fn import_backup_json(conn: &mut Connection, raw: &str) -> Result<ImportSumm
                     t.recurrence_id,
                     t.is_archived as i32,
                     t.completion_note,
+                    t.is_all_day as i32,
                     now
                 ],
             )
@@ -388,11 +393,17 @@ pub fn import_backup_json(conn: &mut Connection, raw: &str) -> Result<ImportSumm
                 .filter(|id| !id.is_empty())
                 .map(String::from)
                 .unwrap_or_else(|| deterministic_sync_id("list", &format!("{}:{}", title, l.order_index)));
+            let checklist_json = l
+                .checklist_json
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("[]");
             tx.execute(
                 "INSERT INTO lists (
                     sync_id, name, content, tag, background_color,
-                    is_pinned, order_index, is_archived, updated_at, is_dirty
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1)
+                    is_pinned, order_index, is_archived, checklist_json, updated_at, is_dirty
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1)
                  ON CONFLICT(sync_id) DO UPDATE SET
                     name = excluded.name,
                     content = excluded.content,
@@ -401,6 +412,7 @@ pub fn import_backup_json(conn: &mut Connection, raw: &str) -> Result<ImportSumm
                     is_pinned = excluded.is_pinned,
                     order_index = excluded.order_index,
                     is_archived = excluded.is_archived,
+                    checklist_json = excluded.checklist_json,
                     updated_at = excluded.updated_at,
                     deleted_at = NULL,
                     is_dirty = 1",
@@ -413,6 +425,7 @@ pub fn import_backup_json(conn: &mut Connection, raw: &str) -> Result<ImportSumm
                     l.is_pinned as i32,
                     l.order_index,
                     l.is_archived as i32,
+                    checklist_json,
                     now
                 ],
             )
@@ -565,7 +578,7 @@ pub fn export_backup_json(conn: &Connection) -> Result<String, String> {
 
         let mut stmt = conn
             .prepare(
-                "SELECT sync_id, name, is_completed, completion_date, priority, tag, order_index, notes, due_date, end_date, reminder_minutes_before, recurrence_id, is_archived, completion_note
+                "SELECT sync_id, name, is_completed, completion_date, priority, tag, order_index, notes, due_date, end_date, reminder_minutes_before, recurrence_id, is_archived, completion_note, is_all_day
                  FROM tasks WHERE deleted_at IS NULL",
             )
             .map_err(|e| e.to_string())?;
@@ -589,6 +602,7 @@ pub fn export_backup_json(conn: &Connection) -> Result<String, String> {
                     recurrence_id: r.get(11)?,
                     is_archived: r.get::<_, i32>(12)? != 0,
                     completion_note: r.get(13)?,
+                    is_all_day: r.get::<_, i32>(14)? != 0,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -604,7 +618,7 @@ pub fn export_backup_json(conn: &Connection) -> Result<String, String> {
     let mut lists = Vec::new();
     {
         let mut stmt = conn
-            .prepare("SELECT sync_id, name, content, tag, background_color, is_pinned, order_index, is_archived FROM lists WHERE deleted_at IS NULL")
+            .prepare("SELECT sync_id, name, content, tag, background_color, is_pinned, order_index, is_archived, checklist_json FROM lists WHERE deleted_at IS NULL")
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map([], |r| {
@@ -617,6 +631,7 @@ pub fn export_backup_json(conn: &Connection) -> Result<String, String> {
                     is_pinned: r.get::<_, i32>(5)? != 0,
                     order_index: r.get(6)?,
                     is_archived: r.get::<_, i32>(7)? != 0,
+                    checklist_json: Some(r.get::<_, String>(8)?),
                 })
             })
             .map_err(|e| e.to_string())?;

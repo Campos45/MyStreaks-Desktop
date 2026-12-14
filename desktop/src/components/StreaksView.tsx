@@ -19,6 +19,7 @@ import { DATE_LOCALES, TRANSLATIONS, type LangCode } from "../i18n";
 import type { StreakDto, TagDto } from "../types";
 import { getTagColor } from "../utils/tags";
 import { swapSyncIdOrder } from "../utils/reorder";
+import { getContrastTextColor } from "../utils/schedule";
 import { useUndoToast } from "../hooks/useUndoToast";
 
 const TYPE_LABELS: Record<string, string> = {
@@ -360,14 +361,17 @@ export default function StreaksView({
                     <span className="text-[11px] uppercase tracking-wider px-2 py-0.5 rounded-md bg-slate-800 text-slate-300">
                       {TYPE_LABELS[s.type] ?? s.type}
                     </span>
-                    {s.tag && (
-                      <span
-                        className="text-[11px] px-2 py-0.5 rounded-md text-white font-medium"
-                        style={{ backgroundColor: getTagColor(tags, s.tag, "S") }}
-                      >
-                        {s.tag}
-                      </span>
-                    )}
+                    {s.tag && (() => {
+                      const tagBg = getTagColor(tags, s.tag, "S");
+                      return (
+                        <span
+                          className="text-[11px] px-2 py-0.5 rounded-md font-medium"
+                          style={{ backgroundColor: tagBg, color: getContrastTextColor(tagBg) }}
+                        >
+                          {s.tag}
+                        </span>
+                      );
+                    })()}
                     {s.remind_hour !== null && s.remind_minute !== null && (
                       <span className="text-[11px] text-slate-400">
                         ⏰ {String(s.remind_hour).padStart(2, "0")}:

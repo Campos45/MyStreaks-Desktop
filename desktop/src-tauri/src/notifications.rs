@@ -119,7 +119,7 @@ pub fn start_notification_scheduler(app: AppHandle) {
                         "SELECT sync_id, name, due_date, COALESCE(reminder_minutes_before, 0)
                          FROM tasks
                          WHERE deleted_at IS NULL AND is_archived = 0 AND is_completed = 0
-                           AND due_date IS NOT NULL",
+                           AND due_date IS NOT NULL AND is_all_day = 0",
                     ) {
                         if let Ok(rows) = stmt.query_map([], |r| {
                             Ok((

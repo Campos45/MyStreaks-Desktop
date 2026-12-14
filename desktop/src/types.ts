@@ -40,6 +40,7 @@ export interface TaskDto {
   recurrence_id: string | null;
   is_archived: boolean;
   completion_note: string | null;
+  is_all_day: boolean;
   subtasks: SubTaskDto[];
 }
 
@@ -51,6 +52,13 @@ export interface DiaryEntryDto {
   updated_at: number;
 }
 
+export interface ListChecklistItemDto {
+  sync_id: string;
+  text: string;
+  is_checked: boolean;
+  order_index: number;
+}
+
 export interface ListDto {
   sync_id: string;
   name: string;
@@ -60,6 +68,7 @@ export interface ListDto {
   is_pinned: boolean;
   order_index: number;
   is_archived: boolean;
+  checklist_json: string;
   updated_at: number;
 }
 

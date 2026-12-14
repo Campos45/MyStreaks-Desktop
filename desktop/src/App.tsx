@@ -522,7 +522,7 @@ export default function App() {
         {activeTab === "streaks" && <StreaksView syncVersion={syncVersion} tags={tags} lang={lang} />}
         {activeTab === "tasks" && <TasksView syncVersion={syncVersion} tags={tags} lang={lang} />}
         {activeTab === "week" && <WeekView syncVersion={syncVersion} tags={tags} lang={lang} />}
-        {activeTab === "diary" && <DiaryView syncVersion={syncVersion} lang={lang} />}
+        {activeTab === "diary" && <DiaryView syncVersion={syncVersion} tags={tags} lang={lang} />}
         {activeTab === "lists" && (
           <Suspense
             fallback={

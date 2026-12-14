@@ -97,6 +97,7 @@ pub struct TaskDto {
     pub recurrence_id: Option<String>,
     pub is_archived: bool,
     pub completion_note: Option<String>,
+    pub is_all_day: bool,
     pub subtasks: Vec<SubTaskDto>,
 }
 
@@ -136,6 +137,8 @@ pub struct CreateTaskInput {
     pub end_date: Option<i64>,
     #[serde(default)]
     pub reminder_minutes_before: Option<i32>,
+    #[serde(default)]
+    pub is_all_day: bool,
     pub subtasks: Vec<String>,
 }
 
@@ -156,6 +159,8 @@ pub struct UpdateTaskInput {
     pub due_date: Option<i64>,
     pub end_date: Option<i64>,
     pub reminder_minutes_before: Option<i32>,
+    #[serde(default)]
+    pub is_all_day: bool,
     pub subtasks: Vec<UpdateSubTaskInput>,
 }
 
@@ -188,6 +193,8 @@ pub struct CreateWeekActivityInput {
     pub priority: Option<i32>,
     #[serde(default)]
     pub tag: Option<String>,
+    #[serde(default)]
+    pub is_all_day: bool,
 }
 
 #[derive(Serialize)]
@@ -209,6 +216,7 @@ pub struct ListDto {
     pub is_pinned: bool,
     pub order_index: i32,
     pub is_archived: bool,
+    pub checklist_json: String,
     pub updated_at: i64,
 }
 
@@ -239,6 +247,8 @@ pub struct UpsertListInput {
     pub background_color: Option<String>,
     pub is_pinned: bool,
     pub is_archived: bool,
+    #[serde(default)]
+    pub checklist_json: Option<String>,
 }
 
 pub(crate) fn vault_config_path(app_dir: &Path) -> PathBuf {
@@ -1102,19 +1112,19 @@ pub fn get_tasks(
 
     let sql = match (include_archived, show_recurring) {
         (true, true) =>
-            "SELECT sync_id, name, is_completed, completion_date, priority, tag, notes, due_date, end_date, reminder_minutes_before, recurrence_id, is_archived, completion_note
+            "SELECT sync_id, name, is_completed, completion_date, priority, tag, notes, due_date, end_date, reminder_minutes_before, recurrence_id, is_archived, completion_note, is_all_day
              FROM tasks WHERE deleted_at IS NULL
              ORDER BY is_archived ASC, is_completed ASC, priority DESC, order_index ASC, id DESC",
         (true, false) =>
-            "SELECT sync_id, name, is_completed, completion_date, priority, tag, notes, due_date, end_date, reminder_minutes_before, recurrence_id, is_archived, completion_note
+            "SELECT sync_id, name, is_completed, completion_date, priority, tag, notes, due_date, end_date, reminder_minutes_before, recurrence_id, is_archived, completion_note, is_all_day
              FROM tasks WHERE deleted_at IS NULL AND recurrence_id IS NULL
              ORDER BY is_archived ASC, is_completed ASC, priority DESC, order_index ASC, id DESC",
         (false, true) =>
-            "SELECT sync_id, name, is_completed, completion_date, priority, tag, notes, due_date, end_date, reminder_minutes_before, recurrence_id, is_archived, completion_note
+            "SELECT sync_id, name, is_completed, completion_date, priority, tag, notes, due_date, end_date, reminder_minutes_before, recurrence_id, is_archived, completion_note, is_all_day
              FROM tasks WHERE deleted_at IS NULL AND is_archived = 0
              ORDER BY is_completed ASC, priority DESC, order_index ASC, id DESC",
         (false, false) =>
-            "SELECT sync_id, name, is_completed, completion_date, priority, tag, notes, due_date, end_date, reminder_minutes_before, recurrence_id, is_archived, completion_note
+            "SELECT sync_id, name, is_completed, completion_date, priority, tag, notes, due_date, end_date, reminder_minutes_before, recurrence_id, is_archived, completion_note, is_all_day
              FROM tasks WHERE deleted_at IS NULL AND is_archived = 0 AND recurrence_id IS NULL
              ORDER BY is_completed ASC, priority DESC, order_index ASC, id DESC",
     };
@@ -1136,6 +1146,7 @@ pub fn get_tasks(
                 recurrence_id: row.get(10)?,
                 is_archived: row.get::<_, i32>(11)? != 0,
                 completion_note: row.get(12)?,
+                is_all_day: row.get::<_, i32>(13)? != 0,
                 subtasks: Vec::new(),
             })
         })
@@ -1192,8 +1203,8 @@ pub fn create_task(app: AppHandle, state: State<'_, AppState>, input: CreateTask
 
     let tx = conn.transaction().map_err(|e| e.to_string())?;
     tx.execute(
-        "INSERT INTO tasks (sync_id, name, priority, tag, notes, due_date, end_date, reminder_minutes_before, updated_at, is_dirty)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1)",
+        "INSERT INTO tasks (sync_id, name, priority, tag, notes, due_date, end_date, reminder_minutes_before, is_all_day, updated_at, is_dirty)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1)",
         params![
             task_sync_id,
             name,
@@ -1203,6 +1214,7 @@ pub fn create_task(app: AppHandle, state: State<'_, AppState>, input: CreateTask
             input.due_date,
             input.end_date,
             input.reminder_minutes_before,
+            input.is_all_day as i32,
             now
         ],
     )
@@ -1242,8 +1254,8 @@ pub fn update_task(app: AppHandle, state: State<'_, AppState>, input: UpdateTask
     tx.execute(
         "UPDATE tasks
          SET name = ?1, priority = ?2, tag = ?3, notes = ?4, due_date = ?5, end_date = ?6,
-             reminder_minutes_before = ?7, updated_at = ?8, is_dirty = 1
-         WHERE sync_id = ?9 AND deleted_at IS NULL",
+             reminder_minutes_before = ?7, is_all_day = ?8, updated_at = ?9, is_dirty = 1
+         WHERE sync_id = ?10 AND deleted_at IS NULL",
         params![
             name,
             input.priority.clamp(1, 5),
@@ -1252,6 +1264,7 @@ pub fn update_task(app: AppHandle, state: State<'_, AppState>, input: UpdateTask
             input.due_date,
             input.end_date,
             input.reminder_minutes_before,
+            input.is_all_day as i32,
             now,
             input.sync_id
         ],
@@ -1505,11 +1518,11 @@ pub fn get_tasks_in_range(
 
     let mut stmt = conn
         .prepare(
-            "SELECT sync_id, name, is_completed, completion_date, priority, tag, notes, due_date, end_date, reminder_minutes_before, recurrence_id, is_archived, completion_note
+            "SELECT sync_id, name, is_completed, completion_date, priority, tag, notes, due_date, end_date, reminder_minutes_before, recurrence_id, is_archived, completion_note, is_all_day
              FROM tasks
              WHERE deleted_at IS NULL AND is_archived = 0 AND due_date IS NOT NULL
-               AND due_date >= ?1 AND due_date <= ?2
-             ORDER BY due_date ASC, priority ASC",
+               AND COALESCE(end_date, due_date) >= ?1 AND COALESCE(end_date, due_date) <= ?2
+             ORDER BY is_all_day DESC, due_date ASC, priority DESC",
         )
         .map_err(|e| e.to_string())?;
 
@@ -1529,6 +1542,7 @@ pub fn get_tasks_in_range(
                 recurrence_id: row.get(10)?,
                 is_archived: row.get::<_, i32>(11)? != 0,
                 completion_note: row.get(12)?,
+                is_all_day: row.get::<_, i32>(13)? != 0,
                 subtasks: Vec::new(),
             })
         })
@@ -1545,7 +1559,7 @@ pub fn get_tasks_in_range(
                  FROM subtasks s
                  INNER JOIN tasks t ON t.sync_id = s.task_sync_id
                  WHERE t.deleted_at IS NULL AND t.is_archived = 0 AND t.due_date IS NOT NULL
-                   AND t.due_date >= ?1 AND t.due_date <= ?2 AND s.deleted_at IS NULL
+                   AND COALESCE(t.end_date, t.due_date) >= ?1 AND COALESCE(t.end_date, t.due_date) <= ?2 AND s.deleted_at IS NULL
                  ORDER BY s.order_index ASC",
             )
             .map_err(|e| e.to_string())?;
@@ -1592,8 +1606,8 @@ pub fn create_week_activities(
             continue;
         }
         tx.execute(
-            "INSERT INTO tasks (sync_id, name, priority, tag, notes, due_date, end_date, reminder_minutes_before, recurrence_id, updated_at, is_dirty)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1)",
+            "INSERT INTO tasks (sync_id, name, priority, tag, notes, due_date, end_date, reminder_minutes_before, recurrence_id, is_all_day, updated_at, is_dirty)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1)",
             params![
                 Uuid::new_v4().to_string(),
                 name,
@@ -1604,6 +1618,7 @@ pub fn create_week_activities(
                 item.end_date,
                 item.reminder_minutes_before,
                 item.recurrence_id,
+                item.is_all_day as i32,
                 now
             ],
         )
@@ -1735,11 +1750,11 @@ pub fn get_lists(
     let conn = db_guard.as_ref().ok_or("Cofre bloqueado.")?;
 
     let sql = if include_archived {
-        "SELECT sync_id, name, content, tag, background_color, is_pinned, order_index, is_archived, updated_at
+        "SELECT sync_id, name, content, tag, background_color, is_pinned, order_index, is_archived, checklist_json, updated_at
          FROM lists WHERE deleted_at IS NULL
          ORDER BY is_archived ASC, is_pinned DESC, order_index ASC, updated_at DESC"
     } else {
-        "SELECT sync_id, name, content, tag, background_color, is_pinned, order_index, is_archived, updated_at
+        "SELECT sync_id, name, content, tag, background_color, is_pinned, order_index, is_archived, checklist_json, updated_at
          FROM lists WHERE deleted_at IS NULL AND is_archived = 0
          ORDER BY is_pinned DESC, order_index ASC, updated_at DESC"
     };
@@ -1756,7 +1771,8 @@ pub fn get_lists(
                 is_pinned: row.get::<_, i32>(5)? != 0,
                 order_index: row.get(6)?,
                 is_archived: row.get::<_, i32>(7)? != 0,
-                updated_at: row.get(8)?,
+                checklist_json: row.get::<_, String>(8)?,
+                updated_at: row.get(9)?,
             })
         })
         .map_err(|e| e.to_string())?
@@ -1782,9 +1798,16 @@ pub fn upsert_list(
     };
 
     let sync_id = input.sync_id.unwrap_or_else(|| Uuid::new_v4().to_string());
+    let checklist_json = input
+        .checklist_json
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("[]")
+        .to_string();
     conn.execute(
-        "INSERT INTO lists (sync_id, name, content, tag, background_color, is_pinned, is_archived, updated_at, is_dirty)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1)
+        "INSERT INTO lists (sync_id, name, content, tag, background_color, is_pinned, is_archived, checklist_json, updated_at, is_dirty)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1)
          ON CONFLICT(sync_id) DO UPDATE SET
             name = excluded.name,
             content = excluded.content,
@@ -1792,6 +1815,7 @@ pub fn upsert_list(
             background_color = excluded.background_color,
             is_pinned = excluded.is_pinned,
             is_archived = excluded.is_archived,
+            checklist_json = excluded.checklist_json,
             updated_at = excluded.updated_at,
             deleted_at = NULL,
             is_dirty = 1",
@@ -1803,6 +1827,7 @@ pub fn upsert_list(
             input.background_color,
             input.is_pinned as i32,
             input.is_archived as i32,
+            checklist_json,
             now
         ],
     )
