@@ -64,6 +64,18 @@ export function validateAndDeduplicatePushRecords(records: PushRecordInput[]): P
   return Array.from(dedup.values());
 }
 
+export function shouldRejectPushAsConflict(
+  existing: { revision: number; updatedAt: number } | undefined,
+  rec: { baseRevision: number; updatedAt: number },
+  _forceOverwriteOlder = false
+): boolean {
+  if (!existing) return false;
+  // Causal revision check: if the server already has a newer revision than what the client
+  // based its edit on, flag a conflict. Once the client is at >= existing.revision,
+  // cross-device clock skew must not reject legitimate CRUD edits.
+  return existing.revision > rec.baseRevision;
+}
+
 export async function pushRecords(
   userId: string,
   records: PushRecordInput[],
@@ -139,16 +151,14 @@ export async function pushRecords(
       for (const rec of normalizedRecords) {
         const key = `${rec.entityType}:${rec.syncId}`;
         const existing = existingMap.get(key);
-        const isOlderThanServer =
-          !forceOverwriteOlder && existing && existing.updatedAt - rec.updatedAt > 60_000;
-        if (existing && (existing.revision > rec.baseRevision || isOlderThanServer)) {
+        if (shouldRejectPushAsConflict(existing, rec, forceOverwriteOlder)) {
           conflicts.push({
             entityType: rec.entityType,
             syncId: rec.syncId,
-            serverRevision: existing.revision,
-            remoteCiphertextB64: existing.ciphertextB64,
-            remoteUpdatedAt: existing.updatedAt,
-            remoteDeletedAt: existing.deletedAt,
+            serverRevision: existing!.revision,
+            remoteCiphertextB64: existing!.ciphertextB64,
+            remoteUpdatedAt: existing!.updatedAt,
+            remoteDeletedAt: existing!.deletedAt,
           });
           continue;
         }

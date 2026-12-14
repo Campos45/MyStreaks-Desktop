@@ -9,7 +9,7 @@ import test from "node:test";
 import { getPublicAuthConfig } from "./auth.js";
 import { BackupError, deleteUserBackups, getBackupSlotContent } from "./backup.js";
 import { closeAllSyncEvents, closeUserSyncEvents, notifyUserSyncUpdated, subscribeUserSyncEvents } from "./events.js";
-import { validateAndDeduplicatePushRecords, type PushRecordInput } from "./sync.js";
+import { shouldRejectPushAsConflict, validateAndDeduplicatePushRecords, type PushRecordInput } from "./sync.js";
 
 test("validateAndDeduplicatePushRecords deduplicates identical (entityType, syncId) keeping last", () => {
   const input: PushRecordInput[] = [
@@ -170,4 +170,26 @@ test("getPublicAuthConfig reflects ALLOW_LOCAL_REGISTRATION", () => {
   } finally {
     process.env.ALLOW_LOCAL_REGISTRATION = prev;
   }
+});
+
+test("shouldRejectPushAsConflict uses revision causality and ignores cross-device clock skew", () => {
+  assert.equal(
+    shouldRejectPushAsConflict(undefined, { baseRevision: 0, updatedAt: 1000 }),
+    false
+  );
+  assert.equal(
+    shouldRejectPushAsConflict(
+      { revision: 5, updatedAt: 1_000_000 },
+      { baseRevision: 4, updatedAt: 2_000_000 }
+    ),
+    true
+  );
+  // Client already built on revision 5, even with clock 2 hours behind server
+  assert.equal(
+    shouldRejectPushAsConflict(
+      { revision: 5, updatedAt: 10_000_000 },
+      { baseRevision: 5, updatedAt: 1_000_000 }
+    ),
+    false
+  );
 });

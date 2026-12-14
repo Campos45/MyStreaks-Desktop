@@ -558,7 +558,10 @@ export default function App() {
           conflicts={conflicts}
           lang={lang}
           onClose={() => setShowConflicts(false)}
-          onResolved={loadTagsAndConflicts}
+          onResolved={async () => {
+            await loadTagsAndConflicts();
+            setSyncVersion((v) => v + 1);
+          }}
         />
       )}
 

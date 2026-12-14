@@ -1371,6 +1371,165 @@ fn upsert_conflict(
     }
 }
 
+fn resolve_unresolved_conflicts_for_entity(
+    conn: &Connection,
+    entity_type: &str,
+    entity_sync_id: &str,
+) -> Result<(), String> {
+    conn.execute(
+        "UPDATE sync_conflicts SET resolved = 1 WHERE entity_type = ?1 AND entity_sync_id = ?2 AND resolved = 0",
+        params![entity_type, entity_sync_id],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn opt_str_norm(v: &Value, key: &str) -> Option<String> {
+    v.get(key)
+        .and_then(|x| x.as_str())
+        .map(|s| s.to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn normalized_int_set(v: &Value, key: &str) -> Vec<i64> {
+    let mut nums: Vec<i64> = v
+        .get(key)
+        .and_then(|x| x.as_str())
+        .and_then(|s| serde_json::from_str::<Vec<i64>>(s).ok())
+        .unwrap_or_default();
+    nums.sort_unstable();
+    nums.dedup();
+    nums
+}
+
+fn normalized_streak_days(v: &Value) -> Vec<String> {
+    use chrono::{Local, TimeZone};
+    let nums = normalized_int_set(v, "completed_dates_json");
+    let mut days: Vec<String> = nums
+        .into_iter()
+        .map(|ts| {
+            Local
+                .timestamp_millis_opt(ts)
+                .single()
+                .map(|dt| dt.format("%Y-%m-%d").to_string())
+                .unwrap_or_else(|| ts.to_string())
+        })
+        .collect();
+    days.sort();
+    days.dedup();
+    days
+}
+
+fn normalized_subtasks(v: &Value) -> Vec<(i64, String, bool)> {
+    let mut subs: Vec<(i64, String, bool)> = v
+        .get("subtasks")
+        .and_then(|x| x.as_array())
+        .map(|arr| {
+            arr.iter()
+                .enumerate()
+                .filter_map(|(idx, s)| {
+                    let name = s.get("name")?.as_str()?.trim().to_string();
+                    if name.is_empty() {
+                        return None;
+                    }
+                    let done = s.get("is_completed").and_then(|x| x.as_bool()).unwrap_or(false);
+                    let order = s.get("order_index").and_then(|x| x.as_i64()).unwrap_or(idx as i64);
+                    Some((order, name, done))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    subs.sort();
+    subs
+}
+
+/// Compares two decrypted entity payloads semantically, ignoring transport/derived
+/// noise (`sync_id`, `history_json`, blank vs null optional strings, array ordering).
+fn entities_semantically_equal(
+    entity_type: &str,
+    local_val: &Value,
+    local_deleted_at: Option<i64>,
+    remote_val: &Value,
+    remote_deleted_at: Option<i64>,
+) -> bool {
+    match (local_deleted_at.is_some(), remote_deleted_at.is_some()) {
+        (true, true) => return true,
+        (a, b) if a != b => return false,
+        _ => {}
+    }
+
+    match entity_type {
+        "streak" => {
+            local_val["name"].as_str().unwrap_or("") == remote_val["name"].as_str().unwrap_or("")
+                && local_val["type"].as_str().unwrap_or("D") == remote_val["type"].as_str().unwrap_or("D")
+                && local_val["is_archived"].as_bool().unwrap_or(false)
+                    == remote_val["is_archived"].as_bool().unwrap_or(false)
+                && local_val["order_index"].as_i64().unwrap_or(0)
+                    == remote_val["order_index"].as_i64().unwrap_or(0)
+                && local_val["remind_hour"].as_i64() == remote_val["remind_hour"].as_i64()
+                && local_val["remind_minute"].as_i64() == remote_val["remind_minute"].as_i64()
+                && opt_str_norm(local_val, "tag") == opt_str_norm(remote_val, "tag")
+                && normalized_streak_days(local_val) == normalized_streak_days(remote_val)
+                && normalized_int_set(local_val, "notify_days_json")
+                    == normalized_int_set(remote_val, "notify_days_json")
+        }
+        "task" => {
+            local_val["name"].as_str().unwrap_or("") == remote_val["name"].as_str().unwrap_or("")
+                && local_val["is_completed"].as_bool().unwrap_or(false)
+                    == remote_val["is_completed"].as_bool().unwrap_or(false)
+                && local_val["completion_date"].as_i64() == remote_val["completion_date"].as_i64()
+                && local_val["priority"].as_i64().unwrap_or(3).clamp(1, 5)
+                    == remote_val["priority"].as_i64().unwrap_or(3).clamp(1, 5)
+                && opt_str_norm(local_val, "tag") == opt_str_norm(remote_val, "tag")
+                && local_val["order_index"].as_i64().unwrap_or(0)
+                    == remote_val["order_index"].as_i64().unwrap_or(0)
+                && opt_str_norm(local_val, "notes") == opt_str_norm(remote_val, "notes")
+                && local_val["due_date"].as_i64() == remote_val["due_date"].as_i64()
+                && local_val["end_date"].as_i64() == remote_val["end_date"].as_i64()
+                && local_val["reminder_minutes_before"].as_i64()
+                    == remote_val["reminder_minutes_before"].as_i64()
+                && opt_str_norm(local_val, "recurrence_id")
+                    == opt_str_norm(remote_val, "recurrence_id")
+                && local_val["is_archived"].as_bool().unwrap_or(false)
+                    == remote_val["is_archived"].as_bool().unwrap_or(false)
+                && opt_str_norm(local_val, "completion_note")
+                    == opt_str_norm(remote_val, "completion_note")
+                && normalized_subtasks(local_val) == normalized_subtasks(remote_val)
+        }
+        "list" => {
+            local_val["name"].as_str().unwrap_or("Sem título")
+                == remote_val["name"].as_str().unwrap_or("Sem título")
+                && local_val["content"].as_str().unwrap_or("")
+                    == remote_val["content"].as_str().unwrap_or("")
+                && opt_str_norm(local_val, "tag") == opt_str_norm(remote_val, "tag")
+                && opt_str_norm(local_val, "background_color")
+                    .map(|s| s.to_lowercase())
+                    == opt_str_norm(remote_val, "background_color").map(|s| s.to_lowercase())
+                && local_val["is_pinned"].as_bool().unwrap_or(false)
+                    == remote_val["is_pinned"].as_bool().unwrap_or(false)
+                && local_val["order_index"].as_i64().unwrap_or(0)
+                    == remote_val["order_index"].as_i64().unwrap_or(0)
+                && local_val["is_archived"].as_bool().unwrap_or(false)
+                    == remote_val["is_archived"].as_bool().unwrap_or(false)
+        }
+        "tag" => {
+            local_val["name"].as_str().unwrap_or("") == remote_val["name"].as_str().unwrap_or("")
+                && local_val["color"].as_str().unwrap_or("#757575").to_lowercase()
+                    == remote_val["color"].as_str().unwrap_or("#757575").to_lowercase()
+                && local_val["type"].as_str().unwrap_or("S")
+                    == remote_val["type"].as_str().unwrap_or("S")
+        }
+        "diary" => {
+            local_val["date_iso"].as_str().unwrap_or("")
+                == remote_val["date_iso"].as_str().unwrap_or("")
+                && local_val["content"].as_str().unwrap_or("")
+                    == remote_val["content"].as_str().unwrap_or("")
+                && opt_str_norm(local_val, "mood") == opt_str_norm(remote_val, "mood")
+        }
+        _ => local_val == remote_val,
+    }
+}
+
 struct LocalEntitySummary {
     updated_at: i64,
     deleted_at: Option<i64>,
@@ -2199,6 +2358,32 @@ fn persist_push_stage(
     let mut conflicts_created = 0usize;
     for c in push_conflicts {
         let local_opt = read_local_entity_json(&tx, &c.entity_type, &c.sync_id)?;
+        if let Some((ref local_val, _, local_deleted_at, _)) = local_opt {
+            if entities_semantically_equal(
+                &c.entity_type,
+                local_val,
+                local_deleted_at,
+                &c.remote_val,
+                c.remote_deleted_at,
+            ) {
+                let table = table_for_entity(&c.entity_type)?;
+                let expected_ua = snap
+                    .dirty_plain
+                    .get(&(c.entity_type.clone(), c.sync_id.clone()))
+                    .map(|x| x.3)
+                    .unwrap_or(0);
+                tx.execute(
+                    &format!(
+                        "UPDATE {table} SET base_revision = ?1, is_dirty = CASE WHEN updated_at = ?2 THEN 0 ELSE is_dirty END WHERE sync_id = ?3"
+                    ),
+                    params![c.server_revision, expected_ua, c.sync_id],
+                )
+                .map_err(|e| e.to_string())?;
+                resolve_unresolved_conflicts_for_entity(&tx, &c.entity_type, &c.sync_id)?;
+                continue;
+            }
+        }
+
         let local_str = local_opt.map(|(v, _, _, _)| v.to_string());
         let label = c.remote_val["name"]
             .as_str()
@@ -2237,8 +2422,7 @@ fn persist_push_stage(
     Ok(conflicts_created)
 }
 
-fn apply_pull_stage(
-    app: &AppHandle,
+fn apply_pull_stage_conn(
     conn: &Connection,
     pushed_count: usize,
     mut conflicts_created: usize,
@@ -2260,6 +2444,28 @@ fn apply_pull_stage(
 
         if is_dirty_local == 1 {
             let local_opt = read_local_entity_json(&tx, &item.entity_type, &item.sync_id)?;
+            if let Some((ref local_val, _, local_deleted_at, _)) = local_opt {
+                if entities_semantically_equal(
+                    &item.entity_type,
+                    local_val,
+                    local_deleted_at,
+                    &item.remote_val,
+                    item.deleted_at,
+                ) {
+                    apply_remote_entity_json(
+                        &tx,
+                        &item.entity_type,
+                        &item.sync_id,
+                        &item.remote_val,
+                        item.revision,
+                        item.updated_at,
+                        item.deleted_at,
+                    )?;
+                    resolve_unresolved_conflicts_for_entity(&tx, &item.entity_type, &item.sync_id)?;
+                    pulled += 1;
+                    continue;
+                }
+            }
             let local_str = local_opt.map(|(v, _, _, _)| v.to_string());
             let label = item.remote_val["name"]
                 .as_str()
@@ -2309,23 +2515,45 @@ fn apply_pull_stage(
 
     tx.commit().map_err(|e| e.to_string())?;
 
-    if conflicts_created > 0 {
-        let _ = app
-            .notification()
-            .builder()
-            .title("Conflitos de Sincronização Detetados")
-            .body(format!(
-                "{conflicts_created} alteração(ões) offline precisam da tua escolha manual."
-            ))
-            .show();
-    }
-
     Ok(SyncResultDto {
         pushed: pushed_count,
         pulled,
         conflicts_created,
         latest_revision: final_cursor,
     })
+}
+
+fn apply_pull_stage(
+    app: &AppHandle,
+    conn: &Connection,
+    pushed_count: usize,
+    conflicts_created: usize,
+    pulled_items: Vec<DecryptedPullItem>,
+    final_cursor: i64,
+    now: i64,
+) -> Result<SyncResultDto, String> {
+    let res = apply_pull_stage_conn(
+        conn,
+        pushed_count,
+        conflicts_created,
+        pulled_items,
+        final_cursor,
+        now,
+    )?;
+
+    if res.conflicts_created > 0 {
+        let _ = app
+            .notification()
+            .builder()
+            .title("Conflitos de Sincronização Detetados")
+            .body(format!(
+                "{} alteração(ões) offline precisam da tua escolha manual.",
+                res.conflicts_created
+            ))
+            .show();
+    }
+
+    Ok(res)
 }
 
 fn apply_network_sync_output(
@@ -2390,6 +2618,38 @@ pub fn sync_now_state_with_options(
     force_overwrite_older: bool,
 ) -> Result<SyncResultDto, String> {
     let _sync_guard = state.sync_lock.lock().map_err(|e| e.to_string())?;
+    sync_now_locked(app, state, is_background, force_overwrite_older)
+}
+
+fn sync_if_remote_revision_newer(
+    app: &AppHandle,
+    state: &AppState,
+    remote_rev: i64,
+) -> Result<Option<SyncResultDto>, String> {
+    let _sync_guard = state.sync_lock.lock().map_err(|e| e.to_string())?;
+    if !can_auto_sync_now(state) {
+        return Ok(None);
+    }
+    let current_rev = {
+        let db_guard = state.db.lock().map_err(|e| e.to_string())?;
+        db_guard
+            .as_ref()
+            .and_then(|conn| get_meta(conn, "last_revision"))
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(0)
+    };
+    if remote_rev <= current_rev {
+        return Ok(None);
+    }
+    sync_now_locked(app, state, true, false).map(Some)
+}
+
+fn sync_now_locked(
+    app: &AppHandle,
+    state: &AppState,
+    is_background: bool,
+    force_overwrite_older: bool,
+) -> Result<SyncResultDto, String> {
     let now = chrono::Utc::now().timestamp_millis();
     let cfg_path = crate::commands::vault_config_path(&state.app_dir);
 
@@ -2979,8 +3239,8 @@ pub fn start_realtime_sync_listener(app: AppHandle) {
                                             }
                                         }
                                         if remote_rev > local_rev && can_auto_sync_now(&state) {
-                                            if let Ok(res) = sync_now_state_with_options(&app, &state, true, false) {
-                                                local_rev = res.latest_revision;
+                                            if let Ok(Some(res)) = sync_if_remote_revision_newer(&app, &state, remote_rev) {
+                                                local_rev = local_rev.max(res.latest_revision);
                                                 let _ = app.emit("sync-completed", res);
                                             }
                                         }
@@ -3374,6 +3634,145 @@ mod tests {
             )
             .unwrap();
         assert_eq!(rev, 11);
+        assert_eq!(dirty, 0);
+    }
+
+    #[test]
+    fn entities_semantically_equal_ignores_derived_history_and_blank_strings() {
+        let local_streak = serde_json::json!({
+            "sync_id": "s-1",
+            "name": "Água",
+            "type": "D",
+            "is_archived": false,
+            "order_index": 0,
+            "remind_hour": 9,
+            "remind_minute": 0,
+            "tag": "",
+            "completed_dates_json": "[1700000000000, 1700172800000]",
+            "notify_days_json": "[3,1]",
+            "history_json": "[{\"count\":1}]"
+        });
+        let remote_streak = serde_json::json!({
+            "sync_id": "s-1",
+            "name": "Água",
+            "type": "D",
+            "is_archived": false,
+            "order_index": 0,
+            "remind_hour": 9,
+            "remind_minute": 0,
+            "tag": null,
+            "completed_dates_json": "[1700172800000, 1700000000000]",
+            "notify_days_json": "[1,3]",
+            "history_json": "[]"
+        });
+        assert!(entities_semantically_equal(
+            "streak",
+            &local_streak,
+            None,
+            &remote_streak,
+            None
+        ));
+
+        let mut modified = remote_streak.clone();
+        modified["name"] = serde_json::json!("Água 2L");
+        assert!(!entities_semantically_equal(
+            "streak",
+            &local_streak,
+            None,
+            &modified,
+            None
+        ));
+    }
+
+    #[test]
+    fn persist_push_stage_skips_conflict_when_payloads_equal() {
+        let db = setup_mem_db();
+        set_meta(&db.conn, "server_url", "http://localhost:8443").unwrap();
+        set_meta(&db.conn, "refresh_token", "rt-1").unwrap();
+
+        db.conn
+            .execute(
+                "INSERT INTO tasks (sync_id, name, is_completed, priority, updated_at, base_revision, is_dirty)
+                 VALUES ('t-eq', 'Rever PR', 1, 4, 5000, 2, 1)",
+                [],
+            )
+            .unwrap();
+        upsert_conflict(&db.conn, "task", "t-eq", "rev:2", "old", Some("{}"), "{}", 4000).unwrap();
+
+        let snap = collect_sync_snapshot(&db.conn).unwrap();
+        let (local_val, _, _, _) = read_local_entity_json(&db.conn, "task", "t-eq")
+            .unwrap()
+            .unwrap();
+        let conflicts = vec![DecryptedConflictItem {
+            entity_type: "task".into(),
+            sync_id: "t-eq".into(),
+            server_revision: 9,
+            remote_val: local_val,
+            remote_updated_at: 5100,
+            remote_deleted_at: None,
+        }];
+
+        let created = persist_push_stage(&db.conn, &snap, None, &[], &conflicts, false, 6000).unwrap();
+        assert_eq!(created, 0);
+
+        let unresolved: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sync_conflicts WHERE entity_sync_id = 't-eq' AND resolved = 0",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(unresolved, 0);
+
+        let (base_rev, dirty): (i64, i32) = db
+            .conn
+            .query_row(
+                "SELECT base_revision, is_dirty FROM tasks WHERE sync_id = 't-eq'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(base_rev, 9);
+        assert_eq!(dirty, 0);
+    }
+
+    #[test]
+    fn apply_pull_stage_skips_conflict_when_dirty_local_matches_remote() {
+        let db = setup_mem_db();
+        db.conn
+            .execute(
+                "INSERT INTO lists (sync_id, name, content, is_pinned, order_index, is_archived, updated_at, base_revision, is_dirty)
+                 VALUES ('l-eq', 'Notas', '<p>Ola</p>', 1, 0, 0, 7000, 3, 1)",
+                [],
+            )
+            .unwrap();
+        let (local_val, _, _, _) = read_local_entity_json(&db.conn, "list", "l-eq")
+            .unwrap()
+            .unwrap();
+
+        let pulled = vec![DecryptedPullItem {
+            entity_type: "list".into(),
+            sync_id: "l-eq".into(),
+            revision: 12,
+            remote_val: local_val,
+            updated_at: 7100,
+            deleted_at: None,
+        }];
+
+        let res = apply_pull_stage_conn(&db.conn, 0, 0, pulled, 12, 8000).unwrap();
+        assert_eq!(res.conflicts_created, 0);
+        assert_eq!(res.pulled, 1);
+
+        let (base_rev, dirty): (i64, i32) = db
+            .conn
+            .query_row(
+                "SELECT base_revision, is_dirty FROM lists WHERE sync_id = 'l-eq'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(base_rev, 12);
         assert_eq!(dirty, 0);
     }
 }
