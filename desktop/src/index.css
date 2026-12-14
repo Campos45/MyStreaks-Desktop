@@ -2,11 +2,104 @@
 @tailwind components;
 @tailwind utilities;
 
-/* Light Mode fallbacks for components without explicit light utilities */
+/* ============================================================================
+ * Warm Palette: Bege, Laranja, Branco, Cinzento, Preto e Amarelo
+ * High-contrast rules for both Light Mode (Bege/Branco/Preto/Laranja)
+ * and Dark Mode (Preto/Cinzento/Branco/Laranja/Amarelo).
+ * ============================================================================ */
+
+/* ---------- DARK MODE (.dark) ---------- */
+html.dark body,
+html.dark .bg-slate-950 {
+  background-color: #141210;
+  color: #faf7f2;
+}
+
+html.dark .bg-slate-900,
+html.dark .bg-slate-900\/95,
+html.dark .bg-slate-900\/90,
+html.dark .bg-slate-900\/80,
+html.dark .bg-slate-900\/70,
+html.dark .bg-slate-900\/60,
+html.dark .bg-slate-900\/50,
+html.dark .bg-slate-900\/40 {
+  background-color: #1f1c19;
+}
+
+html.dark .bg-slate-950\/70,
+html.dark .bg-slate-950\/60,
+html.dark .bg-slate-950\/50,
+html.dark .bg-slate-950\/40,
+html.dark .bg-slate-800,
+html.dark .bg-slate-800\/80,
+html.dark .bg-slate-800\/70,
+html.dark .bg-slate-800\/60 {
+  background-color: #2c2824;
+}
+
+html.dark .bg-slate-700,
+html.dark .hover\:bg-slate-700:hover {
+  background-color: #3d3731;
+}
+
+html.dark .border-slate-800,
+html.dark .border-slate-800\/80,
+html.dark .border-slate-800\/70,
+html.dark .border-slate-700 {
+  border-color: #3d3731;
+}
+
+html.dark .text-slate-300 {
+  color: #e5dfd6;
+}
+
+html.dark .text-slate-400 {
+  color: #bfb7ab;
+}
+
+html.dark .text-slate-500 {
+  color: #9e9589;
+}
+
+/* Warm Orange/Yellow accents in Dark Mode */
+html.dark .bg-indigo-600 {
+  background-color: #ea580c;
+  color: #ffffff;
+}
+html.dark .bg-indigo-600:hover,
+html.dark .hover\:bg-indigo-500:hover {
+  background-color: #f97316;
+  color: #18181b;
+}
+html.dark .bg-indigo-950\/30,
+html.dark .bg-indigo-950\/20,
+html.dark .bg-indigo-950\/15,
+html.dark .bg-indigo-600\/20,
+html.dark .bg-indigo-600\/40,
+html.dark .bg-indigo-500\/20,
+html.dark .bg-indigo-500\/15,
+html.dark .bg-indigo-500\/10 {
+  background-color: rgba(234, 88, 12, 0.18);
+}
+html.dark .border-indigo-500,
+html.dark .border-indigo-500\/60,
+html.dark .border-indigo-500\/50,
+html.dark .border-indigo-500\/40,
+html.dark .border-indigo-500\/30,
+html.dark .border-indigo-400 {
+  border-color: rgba(249, 115, 22, 0.55);
+}
+html.dark .text-indigo-400,
+html.dark .text-indigo-300,
+html.dark .text-indigo-200 {
+  color: #fdba74;
+}
+
+/* ---------- LIGHT MODE (html:not(.dark)) ---------- */
 html:not(.dark) body,
 html:not(.dark) .bg-slate-950 {
-  background-color: #f8fafc;
-  color: #0f172a;
+  background-color: #f5efe6;
+  color: #18181b;
 }
 
 html:not(.dark) .bg-slate-900,
@@ -28,68 +121,95 @@ html:not(.dark) .bg-slate-800,
 html:not(.dark) .bg-slate-800\/80,
 html:not(.dark) .bg-slate-800\/70,
 html:not(.dark) .bg-slate-800\/60 {
-  background-color: #f1f5f9;
+  background-color: #ede6da;
 }
 
 html:not(.dark) .bg-slate-700,
-html:not(.dark) .hover\:bg-slate-700:hover {
-  background-color: #e2e8f0;
-}
-
+html:not(.dark) .hover\:bg-slate-700:hover,
 html:not(.dark) .hover\:bg-slate-800:hover,
 html:not(.dark) .hover\:bg-slate-800\/70:hover {
-  background-color: #e2e8f0;
+  background-color: #e2d9cb;
 }
 
 html:not(.dark) .border-slate-800,
 html:not(.dark) .border-slate-800\/80,
 html:not(.dark) .border-slate-800\/70,
-html:not(.dark) .border-slate-700 {
-  border-color: #cbd5e1;
+html:not(.dark) .border-slate-700,
+html:not(.dark) .border-slate-600 {
+  border-color: #d6cfc4;
 }
 
-html:not(.dark) .text-white:not(.bg-indigo-600):not(.bg-indigo-500):not(.bg-orange-600):not(.bg-orange-500):not(.bg-emerald-600):not(.bg-emerald-500):not(.bg-amber-600):not(.bg-red-600):not(.bg-red-500):not(.bg-sky-600):not(.bg-violet-600):not(.bg-blue-600):not(.bg-rose-600):not([style*="background-color"]),
+/* Text contrast in Light Mode */
+html:not(.dark) .text-white:not(.bg-indigo-600):not(.bg-indigo-500):not(.bg-orange-600):not(.bg-orange-500):not(.bg-emerald-600):not(.bg-emerald-500):not(.bg-red-600):not(.bg-red-500):not(.bg-sky-600):not(.bg-violet-600):not(.bg-blue-600):not(.bg-rose-600):not([style*="background-color"]),
 html:not(.dark) .text-slate-100,
 html:not(.dark) .text-slate-200 {
-  color: #0f172a;
+  color: #18181b;
 }
 
-html:not(.dark) .hover\:text-white:hover:not(.bg-indigo-600):not(.bg-indigo-500):not(.bg-orange-600):not(.bg-orange-500):not(.bg-emerald-600):not(.bg-emerald-500):not(.bg-amber-600):not(.bg-red-600):not(.bg-red-500):not(.hover\:bg-red-600):not(.hover\:bg-indigo-600):not(.hover\:bg-indigo-500):not(.hover\:bg-emerald-600):not(.hover\:bg-orange-500):not([style*="background-color"]),
+html:not(.dark) .hover\:text-white:hover:not(.bg-indigo-600):not(.bg-indigo-500):not(.bg-orange-600):not(.bg-orange-500):not(.bg-emerald-600):not(.bg-emerald-500):not(.bg-red-600):not(.bg-red-500):not(.hover\:bg-red-600):not(.hover\:bg-indigo-600):not(.hover\:bg-indigo-500):not(.hover\:bg-emerald-600):not(.hover\:bg-orange-500):not([style*="background-color"]),
 html:not(.dark) .hover\:text-slate-100:hover {
-  color: #0f172a;
+  color: #18181b;
 }
 
-/* Preserve light text inside dark note cards & colored badges in Light Mode */
-html:not(.dark) .note-card-dark,
-html:not(.dark) .note-card-dark h3,
-html:not(.dark) .note-card-dark input,
-html:not(.dark) .note-card-dark .ProseMirror,
-html:not(.dark) .note-card-dark .text-white {
-  color: #f8fafc;
+html:not(.dark) .text-slate-300,
+html:not(.dark) .text-slate-400,
+html:not(.dark) .text-slate-500 {
+  color: #4b4740;
 }
-html:not(.dark) .note-card-dark .text-slate-300,
-html:not(.dark) .note-card-dark .text-slate-400 {
-  color: #cbd5e1;
+
+/* Warm Orange/Yellow accents in Light Mode */
+html:not(.dark) .bg-indigo-600,
+html:not(.dark) .bg-indigo-500 {
+  background-color: #ea580c;
+  color: #ffffff;
 }
-html:not(.dark) .note-card-dark input {
-  background-color: transparent;
+html:not(.dark) .bg-indigo-600:hover,
+html:not(.dark) .hover\:bg-indigo-500:hover {
+  background-color: #c2410c;
+  color: #ffffff;
 }
 html:not(.dark) .bg-indigo-950\/30,
 html:not(.dark) .bg-indigo-950\/20,
-html:not(.dark) .bg-indigo-950\/15 {
-  background-color: #eef2ff;
+html:not(.dark) .bg-indigo-950\/15,
+html:not(.dark) .bg-indigo-600\/20,
+html:not(.dark) .bg-indigo-600\/40,
+html:not(.dark) .bg-indigo-500\/20,
+html:not(.dark) .bg-indigo-500\/15,
+html:not(.dark) .bg-indigo-500\/10 {
+  background-color: #ffedd5;
 }
-html:not(.dark) .bg-emerald-950\/20 {
+html:not(.dark) .border-indigo-500,
+html:not(.dark) .border-indigo-500\/60,
+html:not(.dark) .border-indigo-500\/50,
+html:not(.dark) .border-indigo-500\/40,
+html:not(.dark) .border-indigo-500\/30,
+html:not(.dark) .border-indigo-400 {
+  border-color: #ea580c;
+}
+
+html:not(.dark) .bg-amber-500\/10,
+html:not(.dark) .bg-amber-500\/15,
+html:not(.dark) .bg-amber-500\/20,
+html:not(.dark) .bg-orange-500\/10,
+html:not(.dark) .bg-orange-500\/15 {
+  background-color: #fef3c7;
+}
+html:not(.dark) .bg-emerald-950\/20,
+html:not(.dark) .bg-emerald-500\/15,
+html:not(.dark) .bg-emerald-500\/10 {
   background-color: #ecfdf5;
 }
 html:not(.dark) .bg-red-950\/60,
-html:not(.dark) .bg-red-950\/40 {
+html:not(.dark) .bg-red-950\/40,
+html:not(.dark) .bg-red-600\/20,
+html:not(.dark) .bg-red-500\/10 {
   background-color: #fef2f2;
 }
+
 html:not(.dark) .text-indigo-200,
 html:not(.dark) .text-indigo-300,
 html:not(.dark) .text-indigo-400 {
-  color: #3730a3;
+  color: #9a3412;
 }
 html:not(.dark) .text-red-200,
 html:not(.dark) .text-red-300,
@@ -99,7 +219,7 @@ html:not(.dark) .text-red-400 {
 html:not(.dark) .text-amber-200,
 html:not(.dark) .text-amber-300,
 html:not(.dark) .text-amber-400 {
-  color: #92400e;
+  color: #854d0e;
 }
 html:not(.dark) .text-orange-200,
 html:not(.dark) .text-orange-300,
@@ -120,18 +240,29 @@ html:not(.dark) .text-violet-400 {
   color: #6d28d9;
 }
 
-html:not(.dark) .text-slate-300,
-html:not(.dark) .text-slate-400,
-html:not(.dark) .text-slate-500 {
-  color: #475569;
-}
-
+/* Form controls in Light Mode */
 html:not(.dark) input,
 html:not(.dark) select,
 html:not(.dark) textarea {
   background-color: #ffffff;
-  color: #0f172a;
-  border-color: #cbd5e1;
+  color: #18181b;
+  border-color: #d6cfc4;
+}
+
+/* Preserve light text inside dark note cards in Light Mode */
+html:not(.dark) .note-card-dark,
+html:not(.dark) .note-card-dark h3,
+html:not(.dark) .note-card-dark input,
+html:not(.dark) .note-card-dark .ProseMirror,
+html:not(.dark) .note-card-dark .text-white {
+  color: #faf7f2;
+}
+html:not(.dark) .note-card-dark .text-slate-300,
+html:not(.dark) .note-card-dark .text-slate-400 {
+  color: #d6cfc4;
+}
+html:not(.dark) .note-card-dark input {
+  background-color: transparent;
 }
 
 /* TipTap rich editor base styling (Notion-like blocks) */
@@ -169,16 +300,16 @@ html:not(.dark) textarea {
 }
 
 .ProseMirror blockquote {
-  border-left: 3px solid #6366f1;
+  border-left: 3px solid #ea580c;
   padding-left: 0.85rem;
   margin: 0.45rem 0;
-  opacity: 0.9;
+  opacity: 0.92;
   font-style: italic;
 }
 
 .ProseMirror pre {
-  background: rgba(15, 23, 42, 0.55);
-  color: #e2e8f0;
+  background: rgba(24, 24, 27, 0.88);
+  color: #faf7f2;
   border-radius: 0.5rem;
   padding: 0.65rem 0.8rem;
   font-family: ui-monospace, monospace;

@@ -3,7 +3,6 @@ import { invoke } from "@tauri-apps/api/core";
 import {
   ChevronLeft,
   ChevronRight,
-  ChevronDown,
   Plus,
   Check,
   Trash2,
@@ -60,7 +59,7 @@ export default function WeekView({
   const [weekStart, setWeekStart] = useState<Date>(() => getMonday(new Date()));
   const [activities, setActivities] = useState<TaskDto[]>([]);
   const [streaks, setStreaks] = useState<StreakDto[]>([]);
-  const [expandedAllDay, setExpandedAllDay] = useState<Record<string, boolean>>({});
+  const [pendingModalDayIdx, setPendingModalDayIdx] = useState<number | null>(null);
   const [showModal, setShowModal] = useState(false);
   const [editingItem, setEditingItem] = useState<TaskDto | null>(null);
 
@@ -446,7 +445,6 @@ export default function WeekView({
             (a) => a.is_all_day && a.is_completed
           );
           const timedItems = dayItems.filter((a) => !a.is_all_day);
-          const isAllDayExpanded = expandedAllDay[dayKey] ?? false;
           const pendingStreaks = streaks.filter((s) => isStreakPendingOnDay(s, day, today));
           const pendingHeaderCount = pendingUntimedItems.length + pendingStreaks.length;
 
@@ -481,114 +479,19 @@ export default function WeekView({
                 </button>
               </div>
 
-              {/* Unified Expandable Menu at Top of Day: Pending Streaks + Untimed Tasks */}
+              {/* Clickable Trigger Above Day -> Opens Full Pop-up Over Week */}
               {pendingHeaderCount > 0 && (
-                <div className="rounded-xl border border-amber-500/35 bg-amber-500/10 p-2 space-y-1.5">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setExpandedAllDay((prev) => ({
-                        ...prev,
-                        [dayKey]: !isAllDayExpanded,
-                      }))
-                    }
-                    className="w-full flex items-center justify-between gap-1 text-[11px] font-semibold text-amber-300"
-                  >
-                    <span className="truncate">
-                      Por fazer ({pendingHeaderCount})
-                    </span>
-                    {isAllDayExpanded ? (
-                      <ChevronDown className="w-3.5 h-3.5 shrink-0" />
-                    ) : (
-                      <ChevronRight className="w-3.5 h-3.5 shrink-0" />
-                    )}
-                  </button>
-                  {isAllDayExpanded && (
-                    <div className="space-y-2 pt-1">
-                      {pendingStreaks.length > 0 && (
-                        <div className="space-y-1">
-                          <div className="text-[10px] font-semibold uppercase tracking-wide text-orange-300 flex items-center gap-1">
-                            <Flame className="w-3 h-3" />
-                            Streaks ({pendingStreaks.length})
-                          </div>
-                          {pendingStreaks.map((s) => (
-                            <div
-                              key={s.sync_id}
-                              className="flex items-center justify-between gap-1 rounded-lg border border-orange-500/25 bg-slate-900/70 px-2 py-1 text-[11px] text-slate-200"
-                            >
-                              <span className="truncate">{s.name}</span>
-                              {isToday ? (
-                                <button
-                                  type="button"
-                                  onClick={() => handleToggleStreakToday(s, day)}
-                                  title="Marcar streak como feita hoje"
-                                  className="shrink-0 w-4 h-4 rounded border border-orange-400/60 hover:bg-emerald-600 hover:border-emerald-500 flex items-center justify-center text-transparent hover:text-white transition"
-                                >
-                                  <Check className="w-3 h-3" />
-                                </button>
-                              ) : (
-                                <span className="text-[9px] text-orange-300/80 shrink-0">
-                                  {s.type}
-                                </span>
-                              )}
-                            </div>
-                          ))}
-                        </div>
-                      )}
-
-                      {pendingUntimedItems.length > 0 && (
-                        <div className="space-y-1.5">
-                          <div className="text-[10px] font-semibold uppercase tracking-wide text-amber-300 flex items-center gap-1">
-                            <Clock className="w-3 h-3" />
-                            Sem hora ({pendingUntimedItems.length})
-                          </div>
-                          {pendingUntimedItems.map((item) => (
-                            <div
-                              key={item.sync_id}
-                              className="rounded-lg border border-slate-800 bg-slate-900/80 px-2 py-1.5 text-[11px] space-y-1"
-                            >
-                              <div className="flex items-start justify-between gap-1">
-                                <button
-                                  type="button"
-                                  onClick={() => handleToggle(item)}
-                                  className="mt-0.5 w-3.5 h-3.5 rounded border border-slate-500 flex items-center justify-center shrink-0"
-                                />
-                                <span className="flex-1 font-medium truncate text-white">
-                                  {item.name}
-                                </span>
-                                <button
-                                  type="button"
-                                  onClick={() => handleDeleteRequest(item)}
-                                  className="text-slate-400 hover:text-red-400 shrink-0"
-                                  title={t.delete}
-                                >
-                                  <Trash2 className="w-3 h-3" />
-                                </button>
-                              </div>
-                              <div className="flex items-center justify-between gap-1">
-                                <button
-                                  type="button"
-                                  onClick={() => openEditModal(item, true)}
-                                  className="inline-flex items-center gap-1 text-[10px] font-medium text-indigo-300 hover:underline"
-                                >
-                                  <Clock className="w-2.5 h-2.5" />
-                                  Associar hora
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => openEditModal(item, false)}
-                                  className="text-[10px] text-slate-400 hover:text-white"
-                                >
-                                  {t.edit}
-                                </button>
-                              </div>
-                            </div>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </div>
+                <button
+                  type="button"
+                  onClick={() => setPendingModalDayIdx(idx)}
+                  className="w-full rounded-xl border border-amber-500/40 bg-amber-500/15 hover:bg-amber-500/20 px-2.5 py-2 flex items-center justify-between gap-1 text-[11px] font-semibold text-amber-300 transition text-left"
+                >
+                  <span className="inline-flex items-center gap-1 truncate">
+                    <Flame className="w-3.5 h-3.5 shrink-0 text-orange-400" />
+                    Por fazer ({pendingHeaderCount})
+                  </span>
+                  <ChevronRight className="w-3.5 h-3.5 shrink-0" />
+                </button>
               )}
 
               <div className="space-y-2 flex-1">
@@ -740,6 +643,186 @@ export default function WeekView({
           </div>
         </div>
       )}
+
+      {pendingModalDayIdx !== null && (() => {
+        const modalDay = days[pendingModalDayIdx];
+        const modalIsToday = isSameDay(modalDay, today);
+        const modalDayKey = `${modalDay.getFullYear()}-${modalDay.getMonth()}-${modalDay.getDate()}`;
+        const modalDayItems = activitiesByDayKey.get(modalDayKey) ?? [];
+        const modalPendingUntimed = modalDayItems.filter((a) => a.is_all_day && !a.is_completed);
+        const modalPendingStreaks = streaks.filter((s) => isStreakPendingOnDay(s, modalDay, today));
+        const modalTotal = modalPendingStreaks.length + modalPendingUntimed.length;
+
+        return (
+          <div
+            className="fixed inset-0 bg-black/70 flex items-center justify-center p-4 z-50"
+            onClick={() => setPendingModalDayIdx(null)}
+          >
+            <div
+              className="max-w-lg w-full max-h-[85vh] overflow-y-auto rounded-2xl border border-slate-800 bg-slate-900 p-6 space-y-5 shadow-2xl"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-center justify-between gap-3">
+                <div>
+                  <h3 className="text-lg font-bold text-white capitalize">
+                    Por fazer —{" "}
+                    {modalDay.toLocaleDateString(DATE_LOCALES[lang], {
+                      weekday: "long",
+                      day: "2-digit",
+                      month: "long",
+                    })}
+                  </h3>
+                  <p className="text-xs text-slate-400">
+                    {modalTotal} item(ns) pendente(s) neste dia
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setPendingModalDayIdx(null)}
+                  className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              {modalTotal === 0 ? (
+                <p className="text-sm text-slate-400 py-6 text-center">
+                  Tudo concluído para este dia!
+                </p>
+              ) : (
+                <>
+                  {modalPendingStreaks.length > 0 && (
+                    <div className="space-y-2.5">
+                      <div className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-orange-300">
+                        <Flame className="w-4 h-4" />
+                        Streaks por fazer ({modalPendingStreaks.length})
+                      </div>
+                      <div className="space-y-2">
+                        {modalPendingStreaks.map((s) => {
+                          const periodLabel =
+                            s.type === "S"
+                              ? "Semanal"
+                              : s.type === "M"
+                              ? "Mensal"
+                              : "Diária";
+                          return (
+                            <div
+                              key={s.sync_id}
+                              className="flex items-center justify-between gap-3 rounded-xl border border-orange-500/30 bg-slate-950/60 px-4 py-3"
+                            >
+                              <div className="min-w-0 flex-1 space-y-0.5">
+                                <div className="text-sm font-medium text-white break-words">
+                                  {s.name}
+                                </div>
+                                <div className="text-xs text-slate-400">
+                                  {periodLabel} • 🔥 {s.count}
+                                  {s.tag ? ` • ${s.tag}` : ""}
+                                </div>
+                              </div>
+                              {modalIsToday ? (
+                                <button
+                                  type="button"
+                                  onClick={() => handleToggleStreakToday(s, modalDay)}
+                                  className="shrink-0 inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 px-3 py-1.5 text-xs font-medium text-white transition"
+                                >
+                                  <Check className="w-3.5 h-3.5" />
+                                  Concluir
+                                </button>
+                              ) : (
+                                <span className="shrink-0 rounded-lg border border-slate-700 px-2.5 py-1 text-[11px] text-slate-400">
+                                  {periodLabel}
+                                </span>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  {modalPendingUntimed.length > 0 && (
+                    <div className="space-y-2.5">
+                      <div className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-amber-300">
+                        <Clock className="w-4 h-4" />
+                        Tarefas sem hora marcada ({modalPendingUntimed.length})
+                      </div>
+                      <div className="space-y-2">
+                        {modalPendingUntimed.map((item) => (
+                          <div
+                            key={item.sync_id}
+                            className="rounded-xl border border-slate-800 bg-slate-950/60 px-4 py-3 space-y-2"
+                          >
+                            <div className="flex items-start justify-between gap-3">
+                              <button
+                                type="button"
+                                onClick={() => handleToggle(item)}
+                                className="mt-0.5 w-5 h-5 rounded-md border border-slate-500 hover:border-emerald-500 flex items-center justify-center shrink-0"
+                                title="Concluir tarefa"
+                              />
+                              <div className="min-w-0 flex-1 space-y-1">
+                                <div className="text-sm font-medium text-white break-words">
+                                  {item.name}
+                                </div>
+                                {item.notes && (
+                                  <p className="text-xs text-slate-400 break-words">
+                                    {item.notes}
+                                  </p>
+                                )}
+                                {item.tag && (() => {
+                                  const bg = getTagColor(tags, item.tag, "T");
+                                  return (
+                                    <span
+                                      className="inline-block px-2 py-0.5 rounded text-[11px] font-medium"
+                                      style={{ backgroundColor: bg, color: getContrastTextColor(bg) }}
+                                    >
+                                      {item.tag}
+                                    </span>
+                                  );
+                                })()}
+                              </div>
+                            </div>
+                            <div className="flex items-center justify-end gap-2 pt-1">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setPendingModalDayIdx(null);
+                                  openEditModal(item, true);
+                                }}
+                                className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 px-3 py-1.5 text-xs font-medium text-white transition"
+                              >
+                                <Clock className="w-3.5 h-3.5" />
+                                Associar hora
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setPendingModalDayIdx(null);
+                                  openEditModal(item, false);
+                                }}
+                                className="rounded-lg border border-slate-700 px-3 py-1.5 text-xs text-slate-300 hover:text-white"
+                              >
+                                {t.edit}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteRequest(item)}
+                                className="p-1.5 rounded-lg text-slate-400 hover:text-red-400"
+                                title={t.delete}
+                              >
+                                <Trash2 className="w-4 h-4" />
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          </div>
+        );
+      })()}
 
       {showModal && (
         <div className="fixed inset-0 bg-black/70 flex items-center justify-center p-4 z-50">
