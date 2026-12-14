@@ -262,7 +262,10 @@ export default function DiaryView({
 
   const handleCreateDayTask = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!taskName.trim()) return;
+    if (!taskName.trim()) {
+      setTaskError("O nome da tarefa não pode estar vazio.");
+      return;
+    }
     const built = buildTaskTimestamps(
       selectedIso,
       taskHasTime,
@@ -282,21 +285,26 @@ export default function DiaryView({
       .map((s) => s.trim())
       .filter(Boolean);
 
-    await invoke("create_task", {
-      input: {
-        name: taskName.trim(),
-        priority: taskPriority,
-        tag: taskTag.trim() || null,
-        notes: taskNotes.trim() || null,
-        due_date: built.dueMs,
-        end_date: built.endMs,
-        reminder_minutes_before: parsedReminder,
-        is_all_day: built.isAllDay,
-        subtasks,
-      },
-    });
-    setShowTaskModal(false);
-    await Promise.all([loadSelectedDay(), loadMonthIndicators()]);
+    try {
+      setTaskError(null);
+      await invoke("create_task", {
+        input: {
+          name: taskName.trim(),
+          priority: taskPriority,
+          tag: taskTag.trim() || null,
+          notes: taskNotes.trim() || null,
+          due_date: built.dueMs,
+          end_date: built.endMs,
+          reminder_minutes_before: parsedReminder,
+          is_all_day: built.isAllDay,
+          subtasks,
+        },
+      });
+      setShowTaskModal(false);
+      await Promise.all([loadSelectedDay(), loadMonthIndicators()]);
+    } catch (err) {
+      setTaskError(String(err));
+    }
   };
 
   const calendarCells = useMemo(() => {
@@ -431,7 +439,16 @@ export default function DiaryView({
                 </h3>
               </div>
 
-              <div className="flex items-center gap-1.5">
+              <div className="flex items-center gap-2 flex-wrap">
+                <button
+                  type="button"
+                  onClick={openCreateTaskModal}
+                  className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 px-2.5 py-1.5 text-xs font-medium text-white transition"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  {t.newTask}
+                </button>
+                <div className="flex items-center gap-1.5">
                 {MOODS.map((m) => (
                   <button
                     key={m}
@@ -448,6 +465,7 @@ export default function DiaryView({
                     {m}
                   </button>
                 ))}
+                </div>
               </div>
             </div>
 

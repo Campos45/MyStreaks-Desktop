@@ -20,6 +20,7 @@ html:not(.dark) .bg-slate-900\/40 {
   background-color: #ffffff;
 }
 
+html:not(.dark) .bg-slate-950\/70,
 html:not(.dark) .bg-slate-950\/60,
 html:not(.dark) .bg-slate-950\/50,
 html:not(.dark) .bg-slate-950\/40,
@@ -32,7 +33,7 @@ html:not(.dark) .bg-slate-800\/60 {
 
 html:not(.dark) .bg-slate-700,
 html:not(.dark) .hover\:bg-slate-700:hover {
-  background-color: #cbd5e1;
+  background-color: #e2e8f0;
 }
 
 html:not(.dark) .hover\:bg-slate-800:hover,
@@ -47,13 +48,13 @@ html:not(.dark) .border-slate-700 {
   border-color: #cbd5e1;
 }
 
-html:not(.dark) .text-white:not([class*="bg-indigo-"]):not([class*="bg-orange-"]):not([class*="bg-emerald-"]):not([class*="bg-amber-"]):not([class*="bg-red-"]):not([class*="bg-sky-"]):not([class*="bg-violet-"]):not([class*="bg-blue-"]):not([class*="bg-rose-"]):not([style*="background-color"]),
+html:not(.dark) .text-white:not(.bg-indigo-600):not(.bg-indigo-500):not(.bg-orange-600):not(.bg-orange-500):not(.bg-emerald-600):not(.bg-emerald-500):not(.bg-amber-600):not(.bg-red-600):not(.bg-red-500):not(.bg-sky-600):not(.bg-violet-600):not(.bg-blue-600):not(.bg-rose-600):not([style*="background-color"]),
 html:not(.dark) .text-slate-100,
 html:not(.dark) .text-slate-200 {
   color: #0f172a;
 }
 
-html:not(.dark) .hover\:text-white:hover:not([class*="bg-indigo-"]):not([class*="bg-orange-"]):not([class*="bg-emerald-"]):not([class*="bg-amber-"]):not([class*="bg-red-"]):not([class*="bg-sky-"]):not([class*="bg-violet-"]):not([class*="bg-blue-"]):not([class*="bg-rose-"]):not([style*="background-color"]),
+html:not(.dark) .hover\:text-white:hover:not(.bg-indigo-600):not(.bg-indigo-500):not(.bg-orange-600):not(.bg-orange-500):not(.bg-emerald-600):not(.bg-emerald-500):not(.bg-amber-600):not(.bg-red-600):not(.bg-red-500):not(.hover\:bg-red-600):not(.hover\:bg-indigo-600):not(.hover\:bg-indigo-500):not(.hover\:bg-emerald-600):not(.hover\:bg-orange-500):not([style*="background-color"]),
 html:not(.dark) .hover\:text-slate-100:hover {
   color: #0f172a;
 }
@@ -86,24 +87,37 @@ html:not(.dark) .bg-red-950\/40 {
   background-color: #fef2f2;
 }
 html:not(.dark) .text-indigo-200,
-html:not(.dark) .text-indigo-300 {
+html:not(.dark) .text-indigo-300,
+html:not(.dark) .text-indigo-400 {
   color: #3730a3;
 }
 html:not(.dark) .text-red-200,
-html:not(.dark) .text-red-300 {
+html:not(.dark) .text-red-300,
+html:not(.dark) .text-red-400 {
   color: #991b1b;
 }
 html:not(.dark) .text-amber-200,
-html:not(.dark) .text-amber-300 {
+html:not(.dark) .text-amber-300,
+html:not(.dark) .text-amber-400 {
   color: #92400e;
 }
 html:not(.dark) .text-orange-200,
-html:not(.dark) .text-orange-300 {
+html:not(.dark) .text-orange-300,
+html:not(.dark) .text-orange-400 {
   color: #9a3412;
 }
+html:not(.dark) .text-emerald-200,
 html:not(.dark) .text-emerald-300,
 html:not(.dark) .text-emerald-400 {
   color: #065f46;
+}
+html:not(.dark) .text-sky-300,
+html:not(.dark) .text-sky-400 {
+  color: #0369a1;
+}
+html:not(.dark) .text-violet-300,
+html:not(.dark) .text-violet-400 {
+  color: #6d28d9;
 }
 
 html:not(.dark) .text-slate-300,

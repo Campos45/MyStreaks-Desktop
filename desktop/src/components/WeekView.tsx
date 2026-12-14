@@ -439,10 +439,16 @@ export default function WeekView({
           const isToday = isSameDay(day, today);
           const dayKey = `${day.getFullYear()}-${day.getMonth()}-${day.getDate()}`;
           const dayItems = activitiesByDayKey.get(dayKey) ?? [];
-          const allDayItems = dayItems.filter((a) => a.is_all_day);
+          const pendingUntimedItems = dayItems.filter(
+            (a) => a.is_all_day && !a.is_completed
+          );
+          const completedUntimedItems = dayItems.filter(
+            (a) => a.is_all_day && a.is_completed
+          );
           const timedItems = dayItems.filter((a) => !a.is_all_day);
           const isAllDayExpanded = expandedAllDay[dayKey] ?? false;
           const pendingStreaks = streaks.filter((s) => isStreakPendingOnDay(s, day, today));
+          const pendingHeaderCount = pendingUntimedItems.length + pendingStreaks.length;
 
           return (
             <div
@@ -475,9 +481,9 @@ export default function WeekView({
                 </button>
               </div>
 
-              {/* Expandable All-Day / Untimed Tasks Section at Top of Day */}
-              {allDayItems.length > 0 && (
-                <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-2 space-y-1.5">
+              {/* Unified Expandable Menu at Top of Day: Pending Streaks + Untimed Tasks */}
+              {pendingHeaderCount > 0 && (
+                <div className="rounded-xl border border-amber-500/35 bg-amber-500/10 p-2 space-y-1.5">
                   <button
                     type="button"
                     onClick={() =>
@@ -486,115 +492,123 @@ export default function WeekView({
                         [dayKey]: !isAllDayExpanded,
                       }))
                     }
-                    className="w-full flex items-center justify-between text-[11px] font-semibold text-amber-300"
+                    className="w-full flex items-center justify-between gap-1 text-[11px] font-semibold text-amber-300"
                   >
-                    <span>Sem hora ({allDayItems.length})</span>
+                    <span className="truncate">
+                      Por fazer ({pendingHeaderCount})
+                    </span>
                     {isAllDayExpanded ? (
-                      <ChevronDown className="w-3.5 h-3.5" />
+                      <ChevronDown className="w-3.5 h-3.5 shrink-0" />
                     ) : (
-                      <ChevronRight className="w-3.5 h-3.5" />
+                      <ChevronRight className="w-3.5 h-3.5 shrink-0" />
                     )}
                   </button>
                   {isAllDayExpanded && (
-                    <div className="space-y-1.5 pt-1">
-                      {allDayItems.map((item) => (
-                        <div
-                          key={item.sync_id}
-                          className={`rounded-lg border px-2 py-1.5 text-[11px] space-y-1 ${
-                            item.is_completed
-                              ? "border-slate-800 bg-slate-900/40 opacity-60"
-                              : "border-slate-800 bg-slate-900/80"
-                          }`}
-                        >
-                          <div className="flex items-start justify-between gap-1">
-                            <button
-                              type="button"
-                              onClick={() => handleToggle(item)}
-                              className={`mt-0.5 w-3.5 h-3.5 rounded border flex items-center justify-center shrink-0 ${
-                                item.is_completed
-                                  ? "bg-emerald-600 border-emerald-500 text-white"
-                                  : "border-slate-500"
-                              }`}
-                            >
-                              {item.is_completed && <Check className="w-2.5 h-2.5" />}
-                            </button>
-                            <span
-                              className={`flex-1 font-medium truncate ${
-                                item.is_completed
-                                  ? "line-through text-slate-400"
-                                  : "text-white"
-                              }`}
-                            >
-                              {item.name}
-                            </span>
-                            <button
-                              type="button"
-                              onClick={() => handleDeleteRequest(item)}
-                              className="text-slate-400 hover:text-red-400 shrink-0"
-                              title={t.delete}
-                            >
-                              <Trash2 className="w-3 h-3" />
-                            </button>
+                    <div className="space-y-2 pt-1">
+                      {pendingStreaks.length > 0 && (
+                        <div className="space-y-1">
+                          <div className="text-[10px] font-semibold uppercase tracking-wide text-orange-300 flex items-center gap-1">
+                            <Flame className="w-3 h-3" />
+                            Streaks ({pendingStreaks.length})
                           </div>
-                          <div className="flex items-center justify-between gap-1">
-                            <button
-                              type="button"
-                              onClick={() => openEditModal(item, true)}
-                              className="inline-flex items-center gap-1 text-[10px] font-medium text-indigo-300 hover:underline"
+                          {pendingStreaks.map((s) => (
+                            <div
+                              key={s.sync_id}
+                              className="flex items-center justify-between gap-1 rounded-lg border border-orange-500/25 bg-slate-900/70 px-2 py-1 text-[11px] text-slate-200"
                             >
-                              <Clock className="w-2.5 h-2.5" />
-                              Associar hora
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => openEditModal(item, false)}
-                              className="text-[10px] text-slate-400 hover:text-white"
-                            >
-                              {t.edit}
-                            </button>
-                          </div>
+                              <span className="truncate">{s.name}</span>
+                              {isToday ? (
+                                <button
+                                  type="button"
+                                  onClick={() => handleToggleStreakToday(s, day)}
+                                  title="Marcar streak como feita hoje"
+                                  className="shrink-0 w-4 h-4 rounded border border-orange-400/60 hover:bg-emerald-600 hover:border-emerald-500 flex items-center justify-center text-transparent hover:text-white transition"
+                                >
+                                  <Check className="w-3 h-3" />
+                                </button>
+                              ) : (
+                                <span className="text-[9px] text-orange-300/80 shrink-0">
+                                  {s.type}
+                                </span>
+                              )}
+                            </div>
+                          ))}
                         </div>
-                      ))}
+                      )}
+
+                      {pendingUntimedItems.length > 0 && (
+                        <div className="space-y-1.5">
+                          <div className="text-[10px] font-semibold uppercase tracking-wide text-amber-300 flex items-center gap-1">
+                            <Clock className="w-3 h-3" />
+                            Sem hora ({pendingUntimedItems.length})
+                          </div>
+                          {pendingUntimedItems.map((item) => (
+                            <div
+                              key={item.sync_id}
+                              className="rounded-lg border border-slate-800 bg-slate-900/80 px-2 py-1.5 text-[11px] space-y-1"
+                            >
+                              <div className="flex items-start justify-between gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => handleToggle(item)}
+                                  className="mt-0.5 w-3.5 h-3.5 rounded border border-slate-500 flex items-center justify-center shrink-0"
+                                />
+                                <span className="flex-1 font-medium truncate text-white">
+                                  {item.name}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteRequest(item)}
+                                  className="text-slate-400 hover:text-red-400 shrink-0"
+                                  title={t.delete}
+                                >
+                                  <Trash2 className="w-3 h-3" />
+                                </button>
+                              </div>
+                              <div className="flex items-center justify-between gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => openEditModal(item, true)}
+                                  className="inline-flex items-center gap-1 text-[10px] font-medium text-indigo-300 hover:underline"
+                                >
+                                  <Clock className="w-2.5 h-2.5" />
+                                  Associar hora
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => openEditModal(item, false)}
+                                  className="text-[10px] text-slate-400 hover:text-white"
+                                >
+                                  {t.edit}
+                                </button>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>
               )}
 
-              {/* Pending Streaks for this Day */}
-              {pendingStreaks.length > 0 && (
-                <div className="rounded-xl border border-orange-500/25 bg-orange-500/10 p-2 space-y-1">
-                  <div className="text-[10px] font-semibold uppercase tracking-wide text-orange-300 flex items-center gap-1">
-                    <Flame className="w-3 h-3" />
-                    Streaks por fazer ({pendingStreaks.length})
-                  </div>
-                  <div className="space-y-1">
-                    {pendingStreaks.map((s) => (
-                      <div
-                        key={s.sync_id}
-                        className="flex items-center justify-between gap-1 text-[11px] text-slate-200"
-                      >
-                        <span className="truncate">{s.name}</span>
-                        {isToday ? (
-                          <button
-                            type="button"
-                            onClick={() => handleToggleStreakToday(s, day)}
-                            title="Marcar streak como feita hoje"
-                            className="shrink-0 w-4 h-4 rounded border border-orange-400/60 hover:bg-emerald-600 hover:border-emerald-500 flex items-center justify-center text-transparent hover:text-white transition"
-                          >
-                            <Check className="w-3 h-3" />
-                          </button>
-                        ) : (
-                          <span className="text-[9px] text-orange-300/80 shrink-0">
-                            {s.type}
-                          </span>
-                        )}
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-
               <div className="space-y-2 flex-1">
+                {completedUntimedItems.map((item) => (
+                  <div
+                    key={item.sync_id}
+                    className="rounded-xl border border-slate-800 bg-slate-900/40 p-2 text-xs opacity-65 flex items-center justify-between gap-1"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => handleToggle(item)}
+                      className="w-4 h-4 rounded bg-emerald-600 border border-emerald-500 text-white flex items-center justify-center shrink-0"
+                    >
+                      <Check className="w-2.5 h-2.5" />
+                    </button>
+                    <span className="flex-1 truncate line-through text-slate-400">
+                      {item.name}
+                    </span>
+                  </div>
+                ))}
                 {timedItems.map((item) => (
                   <div
                     key={item.sync_id}
