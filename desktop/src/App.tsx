@@ -135,16 +135,25 @@ export default function App() {
         } else if (!startupPreviewChecked && !res.needs_welcome && res.is_authenticated) {
           setStartupPreviewChecked(true);
           invoke<SyncPreviewDto>("get_sync_preview")
-            .then((preview) => {
+            .then(async (preview) => {
+              const hasRisk =
+                preview.remote_older_count > 0 || preview.pull_delete_count >= 3;
+              if (hasRisk) {
+                setShowSyncPreview(true);
+                return;
+              }
               const totalChanges =
                 preview.push_count +
                 preview.pull_new_count +
                 preview.pull_update_count +
                 preview.pull_delete_count +
-                preview.conflict_count +
-                preview.remote_older_count;
+                preview.conflict_count;
               if (totalChanges > 0) {
-                setShowSyncPreview(true);
+                const syncRes = await invoke<SyncResultDto>("sync_now");
+                await loadTagsAndConflicts();
+                if (syncRes.pulled > 0 || syncRes.conflicts_created > 0) {
+                  setSyncVersion((v) => v + 1);
+                }
               }
             })
             .catch(() => {});
@@ -493,6 +502,23 @@ export default function App() {
       </aside>
 
       <main className="flex-1 p-8 overflow-y-auto">
+        {conflicts.length > 0 && (
+          <div className="mb-5 rounded-2xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-200">
+            <div className="flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+              <span>
+                <strong>{conflicts.length}</strong> conflito(s) detetado(s). Os restantes dados continuam a sincronizar automaticamente em tempo real.
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowConflicts(true)}
+              className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white font-medium transition"
+            >
+              Resolver {t.conflicts}
+            </button>
+          </div>
+        )}
         {activeTab === "streaks" && <StreaksView syncVersion={syncVersion} tags={tags} lang={lang} />}
         {activeTab === "tasks" && <TasksView syncVersion={syncVersion} tags={tags} lang={lang} />}
         {activeTab === "week" && <WeekView syncVersion={syncVersion} tags={tags} lang={lang} />}

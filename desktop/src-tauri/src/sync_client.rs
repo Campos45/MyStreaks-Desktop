@@ -1892,13 +1892,14 @@ fn analyze_sync_preview(
             }
             Some(local) => {
                 let older = local.deleted_at.is_none()
+                    && local.is_dirty == 0
                     && item.updated_at + 60_000 < local.updated_at;
                 if older {
                     remote_older_count += 1;
                 }
                 if local.is_dirty == 1 {
                     conflict_count += 1;
-                    ("conflict".to_string(), older, Some(local.updated_at))
+                    ("conflict".to_string(), false, Some(local.updated_at))
                 } else if item.deleted_at.is_some() && local.deleted_at.is_none() {
                     pull_delete_count += 1;
                     ("pull_delete".to_string(), older, Some(local.updated_at))
@@ -2866,7 +2867,7 @@ pub fn schedule_debounced_sync(app: AppHandle) {
     let tx = DEBOUNCE_TX.get_or_init(|| {
         let (tx, rx) = mpsc::channel::<AppHandle>();
         std::thread::spawn(move || {
-            let quiet = Duration::from_millis(1200);
+            let quiet = Duration::from_millis(450);
             while let Ok(mut pending_app) = rx.recv() {
                 loop {
                     match rx.recv_timeout(quiet) {
@@ -2892,7 +2893,6 @@ pub fn schedule_debounced_sync(app: AppHandle) {
 pub fn start_realtime_sync_listener(app: AppHandle) {
     use std::io::{BufRead, BufReader};
     std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_secs(6));
         let sse_client = match Client::builder()
             .connect_timeout(Duration::from_secs(5))
             .tcp_keepalive(Some(Duration::from_secs(30)))
@@ -2906,7 +2906,7 @@ pub fn start_realtime_sync_listener(app: AppHandle) {
         loop {
             let state = app.state::<AppState>();
             if !can_auto_sync_now(&state) {
-                std::thread::sleep(std::time::Duration::from_secs(4));
+                std::thread::sleep(std::time::Duration::from_secs(1));
                 backoff_secs = 2;
                 continue;
             }
@@ -2938,7 +2938,7 @@ pub fn start_realtime_sync_listener(app: AppHandle) {
             };
 
             let Some((base, tok, mut local_rev)) = creds else {
-                std::thread::sleep(std::time::Duration::from_secs(4));
+                std::thread::sleep(std::time::Duration::from_secs(1));
                 continue;
             };
 
@@ -2949,6 +2949,15 @@ pub fn start_realtime_sync_listener(app: AppHandle) {
             {
                 Ok(resp) if resp.status().is_success() => {
                     backoff_secs = 2;
+                    // Catch up any changes that happened while offline or before SSE connected
+                    if can_auto_sync_now(&state) {
+                        if let Ok(res) = sync_now_state_with_options(&app, &state, true, false) {
+                            local_rev = local_rev.max(res.latest_revision);
+                            if res.pulled > 0 || res.conflicts_created > 0 {
+                                let _ = app.emit("sync-completed", res);
+                            }
+                        }
+                    }
                     let mut reader = BufReader::new(resp);
                     let mut line = String::new();
                     loop {
@@ -3012,8 +3021,8 @@ pub fn start_auto_sync_scheduler(app: AppHandle) {
     start_realtime_sync_listener(app.clone());
 
     std::thread::spawn(move || {
-        // Initial delay after launch so authenticated login Sync Preview prompt can appear first
-        std::thread::sleep(std::time::Duration::from_secs(35));
+        // Short initial delay so login preview can open on fresh sign-in before fallback polling
+        std::thread::sleep(std::time::Duration::from_secs(8));
 
         loop {
             let state = app.state::<AppState>();
@@ -3023,8 +3032,8 @@ pub fn start_auto_sync_scheduler(app: AppHandle) {
                 }
             }
 
-            // Fallback safety poll every 60 seconds (SSE handles immediate updates)
-            std::thread::sleep(std::time::Duration::from_secs(60));
+            // Fallback safety poll every 25 seconds (SSE handles instant updates)
+            std::thread::sleep(std::time::Duration::from_secs(25));
         }
     });
 }
@@ -3305,6 +3314,21 @@ mod tests {
         assert_eq!(preview.pull_delete_count, 3);
         assert_eq!(preview.risk_warnings.len(), 2);
         assert_eq!(preview.last_sync_device.as_deref(), Some("Pixel"));
+
+        // Dirty local item edited later than server must count ONLY as conflict, not remote_older
+        let mut dirty_meta = HashMap::new();
+        dirty_meta.insert(
+            ("streak".to_string(), "s-1".to_string()),
+            LocalEntitySummary {
+                updated_at: 500_000,
+                deleted_at: None,
+                is_dirty: 1,
+            },
+        );
+        let conflict_only = analyze_sync_preview(&summary, &snap, &dirty_meta, 1, &pulled[..1]);
+        assert_eq!(conflict_only.conflict_count, 1);
+        assert_eq!(conflict_only.remote_older_count, 0);
+        assert_eq!(conflict_only.risk_warnings.len(), 1);
     }
 
     #[test]
